@@ -48,12 +48,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     // Persisted settings
     private int mCodec = 1;           // 1 = HEVC, 0 = H.264
     private int mResMode = 4;         // 4 = 1080p60, 5 = 1440p60
-    private int mBitrateMbps = 80;
+    private int mBitrateMbps = 70;
     private boolean mAudioEnable = true;
     private boolean mRumbleEnable = true;
     private boolean mLightbarEnable = true;
     private boolean mGyroEnable = false;
     private boolean mHudOnStart = true;
+    private boolean mSmoothPacing = true;
     private boolean mAutoConnect = false;
     private int mSelectedUserId = 0;  // 0 = Auto
 
@@ -99,15 +100,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private TextView mTestRumbleBtn;
     private TextView[] mCodecBtns = new TextView[2];
     private TextView[] mResBtns = new TextView[2];
-    private final int[] mBitrates = new int[]{40, 60, 80, 100, 120};
+    private final int[] mBitrates = new int[]{40, 60, 70, 85, 100};
     private TextView[] mBitrateBtns = new TextView[5];
     private LinearLayout mProfileRow;
 
     // Quick panel dynamic views
     private TextView mQpStatsLine;
-    private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn;
+    private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn;
     private TextView[] mQpBrBtns = new TextView[3];
-    private final int[] mQpBrVals = new int[]{40, 80, 120};
+    private final int[] mQpBrVals = new int[]{40, 70, 100};
 
     private long mLastBackPressMs = 0;
     private OnBackInvokedCallback mBackCallback;
@@ -163,6 +164,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             if (mPad != null) mPad.applyPadOutput(heavy, light, r, g, b);
         });
         DirectBridge.nativeInit(DEFAULT_HOST, DEFAULT_PORT);
+        DirectBridge.nativeSetSmoothPacing(mSmoothPacing);
 
         buildUi();
         registerBackHandler();
@@ -174,12 +176,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private void loadPrefs() {
         mCodec = mPrefs.getInt("codec", 1);
         mResMode = mPrefs.getInt("res_mode", 4);
-        mBitrateMbps = mPrefs.getInt("bitrate_mbps", 80);
+        mBitrateMbps = mPrefs.getInt("bitrate_mbps", 70);
+        if (mBitrateMbps > 100 || mBitrateMbps < 40) mBitrateMbps = 70;
         mAudioEnable = mPrefs.getBoolean("audio_enable", true);
         mRumbleEnable = mPrefs.getBoolean("rumble_enable", true);
         mLightbarEnable = mPrefs.getBoolean("lightbar_enable", true);
         mGyroEnable = mPrefs.getBoolean("gyro_enable", false);
         mHudOnStart = mPrefs.getBoolean("hud_on_start", true);
+        mSmoothPacing = mPrefs.getBoolean("smooth_pacing", true);
         mAutoConnect = mPrefs.getBoolean("auto_connect", false);
         mSelectedUserId = mPrefs.getInt("user_id", 0);
     }
@@ -194,6 +198,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 .putBoolean("lightbar_enable", mLightbarEnable)
                 .putBoolean("gyro_enable", mGyroEnable)
                 .putBoolean("hud_on_start", mHudOnStart)
+                .putBoolean("smooth_pacing", mSmoothPacing)
                 .putBoolean("auto_connect", mAutoConnect)
                 .putInt("user_id", mSelectedUserId)
                 .apply();
@@ -532,6 +537,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         }
         right.addView(brSeg);
 
+        TextView brNote = new TextView(this);
+        brNote.setText("70 Mbps rated max on Snapdragon 7s Gen 2 low-latency decoder.");
+        brNote.setTextColor(Theme.COOL_DIM);
+        brNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        LinearLayout.LayoutParams bnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bnLp.topMargin = Theme.dp(this, 4);
+        right.addView(brNote, bnLp);
+
         // 2-column high-contrast toggle chip grid (keeps all controls >=48dp & above fold)
         right.addView(makeFieldLabel("Audio & Haptics"));
         LinearLayout togRow1 = new LinearLayout(this);
@@ -564,7 +578,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         tr3Lp.topMargin = Theme.dp(this, 8);
         togRow3.addView(makeToggleChip("Telemetry HUD", mHudOnStart, c -> {
             mHudOnStart = c; savePrefs();
-        }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 48)));
+        }), chipLeftLp());
+        togRow3.addView(makeToggleChip("Smooth Pacing", mSmoothPacing, c -> {
+            mSmoothPacing = c;
+            DirectBridge.nativeSetSmoothPacing(c);
+            savePrefs();
+            refreshQuickPanelState();
+        }), chipRightLp());
         right.addView(togRow3, tr3Lp);
 
         // PS5 Profile row
@@ -978,6 +998,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         tRow2.addView(mQpGyroBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
         mQuickPanel.addView(tRow2, tRow2Lp);
 
+        mQpSmoothBtn = makeSecondaryButton("Smooth 60 Hz Pacing");
+        mQpSmoothBtn.setOnClickListener(v -> {
+            mSmoothPacing = !mSmoothPacing;
+            DirectBridge.nativeSetSmoothPacing(mSmoothPacing);
+            savePrefs();
+            refreshQuickPanelState();
+        });
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 48));
+        smLp.topMargin = Theme.dp(this, 6);
+        mQuickPanel.addView(mQpSmoothBtn, smLp);
+
         mQuickPanel.addView(makeFieldLabel("Bitrate (Mbps)"));
         LinearLayout qBrSeg = makeSegContainer();
         for (int i = 0; i < mQpBrVals.length; ++i) {
@@ -1044,6 +1076,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         styleToggleChip(mQpRumbleBtn, mRumbleEnable);
         styleToggleChip(mQpLightBtn, mLightbarEnable);
         styleToggleChip(mQpGyroBtn, mGyroEnable);
+        if (mQpSmoothBtn != null) styleToggleChip(mQpSmoothBtn, mSmoothPacing);
         for (int i = 0; i < mQpBrVals.length; ++i) {
             boolean sel = (mBitrateMbps == mQpBrVals[i]);
             mQpBrBtns[i].setBackground(Theme.segmentBg(this, sel));
@@ -1136,12 +1169,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             double rtt = obj.optDouble("usb_rtt_ms", 0.0);
             boolean streaming = obj.optBoolean("streaming", false);
             String codec = obj.optString("codec", "HEVC");
+            String cimpl = obj.optString("codec_impl", "");
             int w = obj.optInt("width", 0);
             int h = obj.optInt("height", 0);
             double fps = obj.optDouble("fps", 0.0);
             double mbps = obj.optDouble("mbps", 0.0);
             double decAvg = obj.optDouble("dec_avg_ms", 0.0);
             double decP95 = obj.optDouble("dec_p95_ms", 0.0);
+            double paceP95 = obj.optDouble("pace_p95_ms", 0.0);
             long drops = obj.optLong("drops", 0);
             long padTx = obj.optLong("pad_tx", 0);
             JSONObject hi = obj.optJSONObject("host_info");
@@ -1215,12 +1250,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 String padStr = mPad.isConnected()
                         ? (batt >= 0 ? "Pad " + batt + "%" : "Pad ON")
                         : "No Pad";
+                String tag = cimpl.contains("low_latency") ? (codec + " LL") : codec;
                 String line = String.format(
-                        "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
-                        codec, w, h, fps, mbps, decAvg, decP95, rtt, padStr, padTx, drops);
+                        "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
+                        tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, padTx, drops);
                 mHudView.setText(line);
-                mQpStatsLine.setText(String.format("%s %dx%d · %.1f fps · dec %.2f ms · usb %.2f ms",
-                        codec, w, h, fps, decAvg, rtt));
+                mQpStatsLine.setText(String.format("%s %dx%d · %.1f fps · dec %.2f ms · pace %.1f ms",
+                        tag, w, h, fps, decAvg, paceP95));
             }
 
             refreshStartButtonState();

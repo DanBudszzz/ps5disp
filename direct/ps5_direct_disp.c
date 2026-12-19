@@ -165,8 +165,31 @@ static void json_escape(char *dst, size_t cap, const char *src) {
   dst[o] = '\0';
 }
 
-static int find_free_out(const struct ps5_usb_session *s) {
-  for (int i = 0; i < s->n_out; ++i) {
+static uint64_t g_tsc_dummy = 0;
+static double g_tsc_ticks_per_ms = 0.0;
+
+static uint64_t rdtsc_now(void) {
+  uint32_t lo = 0, hi = 0;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  g_tsc_dummy = ((uint64_t)hi << 32) | (uint64_t)lo;
+  return g_tsc_dummy;
+}
+
+static double measure_tsc_ticks_per_ms(void) {
+  uint64_t t0 = mono_ns();
+  uint64_t c0 = rdtsc_now();
+  usleep(20000);
+  uint64_t t1 = mono_ns();
+  uint64_t c1 = rdtsc_now();
+  double dt_ms = (double)(t1 - t0) * 1e-6;
+  if (dt_ms < 5.0 || c1 <= c0) return 0.0;
+  return (double)(c1 - c0) / dt_ms;
+}
+
+static int find_free_out(const struct ps5_usb_session *s, int is_video) {
+  /* Reserve the last Bulk OUT slot exclusively for RT traffic (audio, PONG, pad output). */
+  int limit = (is_video && s->n_out > 1) ? (s->n_out - 1) : s->n_out;
+  for (int i = 0; i < limit; ++i) {
     if (s->slots[i].opened && !s->slots[i].in_flight) return i;
   }
   return -1;
@@ -346,7 +369,7 @@ static ps_capture *open_avcap(int want_hevc, int want_1440p, uint32_t avg_bps,
   int switches[5] = {1, 1, 1, 1, 0}; /* HEVC, HDR, LARGE, BITRATE, SMALL */
   ps_capture_set_experimental(switches, "/data/ps5disp_direct_exp");
   ps_capture_set_start_phase(1);
-  ps_capture_set_ticks_per_ms(0.0);
+  ps_capture_set_ticks_per_ms(g_tsc_ticks_per_ms);
 
   uint32_t res = want_1440p ? 5u : 4u;
   ps_capture_set_video_mode(res, 1u /*60fps*/);
@@ -562,10 +585,10 @@ static int drain_completions(struct direct_ctx *c) {
   return did;
 }
 
-static int wait_free_out(struct direct_ctx *c) {
+static int wait_free_out(struct direct_ctx *c, int is_video) {
   uint64_t t0 = mono_ns();
   while (!g_stop && !c->detached) {
-    int slot = find_free_out(c->sess);
+    int slot = find_free_out(c->sess, is_video);
     if (slot >= 0) return slot;
     if (drain_completions(c) < 0) return -1;
     if (mono_ns() - t0 > 2000000000ull) {
@@ -582,10 +605,11 @@ static int send_pkt_blocking(struct direct_ctx *c, uint8_t op, uint16_t flags,
                              const void *payload, uint32_t payload_len,
                              int allow_wait) {
   if (c->detached) return -1;
-  int slot = find_free_out(c->sess);
+  int is_video = (op == DIRECT_OP_VIDEO_AU);
+  int slot = find_free_out(c->sess, is_video);
   if (slot < 0) {
     if (!allow_wait) return -1;
-    slot = wait_free_out(c);
+    slot = wait_free_out(c, is_video);
     if (slot < 0) return -1;
   }
   uint8_t *dst = c->sess->slots[slot].buf;
@@ -608,6 +632,8 @@ static int send_video_au(struct direct_ctx *c, const uint8_t *au, size_t au_len,
   size_t pos = 0;
   int first = 1;
   while (pos < au_len && !g_stop && !c->detached) {
+    /* Drain DualSense IN transfers mid-burst so input stays <1 ms even during large IDRs. */
+    if (drain_completions(c) < 0) return -1;
     size_t chunk = au_len - pos;
     if (chunk > PS5DISP_DIRECT_MAX_PAYLOAD) chunk = PS5DISP_DIRECT_MAX_PAYLOAD;
     int last = (pos + chunk == au_len);
@@ -690,10 +716,11 @@ int main(int argc, char **argv) {
 
   pidfile_takeover();
 
+  g_tsc_ticks_per_ms = measure_tsc_ticks_per_ms();
   int us_rc = ps_user_service_ready();
   int mb_rc = ps_profile_bind_ready();
-  LOG("startup: user_service_rc=%d mbus_ready_rc=%d mode=%s", us_rc, mb_rc,
-      autostart ? "autostart" : "standby");
+  LOG("startup: tsc=%.1f ticks/ms user_service_rc=%d mbus_ready_rc=%d mode=%s",
+      g_tsc_ticks_per_ms, us_rc, mb_rc, autostart ? "autostart" : "standby");
 
   uint8_t *raw_buf = malloc(MAX_AU_BYTES);
   uint8_t *au_buf = malloc(MAX_AU_BYTES + MAX_CSD_BYTES);
@@ -869,7 +896,7 @@ int main(int argc, char **argv) {
         stat_bytes0 = ctx.tx_bytes;
       }
 
-      if (!did_work) usleep(ctx.streaming ? 250 : 500);
+      if (!did_work) usleep(ctx.streaming ? 100 : 500);
     }
 
     close_capture(&ctx);

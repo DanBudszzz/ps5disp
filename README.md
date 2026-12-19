@@ -112,11 +112,12 @@ Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2
 | Steady-state drops / USB errors | `0` recoveries | `0` steady-state drops (`10` startup pre-IDR), `0` USB errors | Parity |
 | Controller forwarding | **Yes** (`pads=1`, tablet-attached gamepad) | **Yes** (`libSceMbus` bound virtual DualSense, `054C:0CE6` batt/touchpad/rumble/lightbar/gyro) | **Feature parity** |
 
-> **Path B v2 live hardware verification (`Ps5DispDirect.apk` `197K`, static `libc++`):**
-> - Auto-detected PS5 FW `11.60` + profiles (`AsherRob20`, `User1`), USB-C RTT, and Bluetooth DualSense (`054C:0CE6`, `batt=45%`, `vib=true`, `light=true`, `touch=true`, `gyro=true`) live on the **Broadcast Preflight Launcher Deck**.
-> - `klog` confirmed silent profile bind with zero `"Who's using this controller?"` popup: `[onDeviceAdded] Assigned device userId:0x11d0ae05` (`deviceId=0x20030d`).
-> - Live 3D gameplay telemetry: **`HEVC 1920x1080 | 59.9 fps | 16.9 Mbps | dec 6.78/9.42 ms | usb 1.62 ms | Pad 45% | tx=319 | drops=3`** (and `6.22–6.99 ms avg` / `0.83–1.71 ms` USB RTT at idle).
-> - In-Stream Quick Panel opens via System Back gesture or 3-finger tap (`PS Button`, `Touchpad Click`, `Force Keyframe`, `HUD`/`Rumble`/`Lightbar`/`Gyro`, `40/80/120 Mbps`, `Resume Display`, `Return to Launcher`).
+> **Path B v2/v3 live hardware verification (`Ps5DispDirect.apk` `205K`, static `libc++`):**
+> - Auto-detected PS5 FW `11.60` + profiles (`AsherRob20`, `User1`), calibrated invariant **`tsc=1596406.3 ticks/ms`**, reserved 1/4 Bulk OUT slots for RT audio/PONG/pad output, and drained DualSense IN transfers mid-keyframe.
+> - Bluetooth DualSense (`054C:0CE6`, `batt=45%`, `vib=true`, `light=true`, `touch=true`, `gyro=true`) bound silently via `libSceMbus` (`bind_rc=0`, `waits=0`, zero profile prompt: `[onDeviceAdded] Assigned device userId:0x11d0ae05`).
+> - Explicit Qualcomm **`c2.qti.*.decoder.low_latency`** silicon (`70 Mbps` SM7435 hardware ceiling, `vendor.qti-ext-dec-picture-order.enable=1`), decoupled decode-input queue thread (`30 ms` timeout), and **60 Hz `releaseOutputBufferAtTime` PLL (`Smooth Pacing`)**.
+> - **Live v3 measured gameplay (`H.264 70 Mbps` cap, `13–41 Mbps` active 3D scene):** **`c2.qti.avc.decoder.low_latency`**, **`59.5–60.5 fps`**, **`dec=7.62–8.75 ms avg / 9.29–11.88 ms p95`** (`-2.2 ms` vs generic decoder), **`pace_p95=0.14–0.26 ms`** deviation from `16.667 ms`, **`usb_rtt=0.80–1.45 ms`**, **`pad_tx=602 == pad_rx=602` (`pad_err=0`, `usb_errs=0`, `0` steady-state drops)**.
+> - Note: `c2.qti.hevc.decoder.low_latency` build & fallback path are shipped and ready to select from the Launcher (`40|60|70|85|100 Mbps`); the live capture above ran on H.264 while the user played.
 > - Keep `/data/prosperosunshine/control_lan` deleted on untrusted LANs when returning to Path A.
 
 > **Real-PS5 fixes applied in this series:**

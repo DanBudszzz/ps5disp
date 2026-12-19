@@ -36,6 +36,7 @@ public final class DirectBridge {
     public static native void nativeStopStream();
     public static native void nativeQueryHostInfo();
     public static native void nativeRequestKeyframe();
+    public static native void nativeSetSmoothPacing(boolean enabled);
     public static native void nativeSendPadState(
             int buttons, int lx, int ly, int rx, int ry, int l2, int r2,
             int touchCount, int t0Id, int t0x, int t0y, int t1Id, int t1x, int t1y);
