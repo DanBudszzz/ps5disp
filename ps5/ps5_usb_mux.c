@@ -474,7 +474,7 @@ static void service_sockets_poll(struct mux_state *m, int usb_fd,
     nfds++;
   }
 
-  int timeout = ps5disp_mux_txq_empty(&m->txq) ? 5 : 1;
+  int timeout = ps5disp_mux_txq_empty(&m->txq) ? 1 : 0;
   int pr = poll(fds, nfds, timeout);
   if (pr <= 0) return;
 
@@ -531,7 +531,7 @@ static void service_sockets_poll(struct mux_state *m, int usb_fd,
       struct udp_flow *u = &m->udp[map_idx[k]];
       if (!u->used) continue;
       uint8_t lane = ps5disp_mux_udp_lane(u->svc_port);
-      for (int burst = 0; burst < 32; ++burst) {
+      for (int burst = 0; burst < 64; ++burst) {
         ssize_t n = recv(u->fd, io_buf, sizeof(io_buf), 0);
         if (n <= 0) break;
         u->last_active_ns = now;

@@ -34,4 +34,8 @@ sleep 3
     echo "$!" >"$PIDFILE"
     echo "started tablet_usb_mux pid=$(cat "$PIDFILE")"
   fi
+  sleep 1
+  for _p in $(pidof tablet_usb_mux 2>/dev/null || cat "$PIDFILE" 2>/dev/null || true); do
+    renice -n -20 -p "$_p" >/dev/null 2>&1 && echo "renice -20 pid=$_p" || true
+  done
 } >>"$BOOT_LOG" 2>&1

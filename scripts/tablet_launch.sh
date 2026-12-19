@@ -49,6 +49,10 @@ fi
 echo "Operator Console: http://127.0.0.1:${HTTP_PORT}"
 echo "Client Host:      127.0.0.1"
 
+for _p in $(pidof tablet_usb_mux 2>/dev/null || cat "$PIDFILE" 2>/dev/null || true); do
+  renice -n -20 -p "$_p" >/dev/null 2>&1 || true
+done
+
 if [ "$LAUNCH_MOONLIGHT" = "1" ] && [ -z "$LAUNCH_CLIENT" ]; then
   LAUNCH_CLIENT="auto"
 fi
