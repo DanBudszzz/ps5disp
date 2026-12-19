@@ -1,44 +1,32 @@
+#include "ps5_usb.h"
+#include "ps5disp_mux.h"
 #include "ps5disp_proto.h"
+#include "ps5disp_sim_wire.h"
 
-#include <dev/usb/usb.h>
-#include <dev/usb/usb_ioctl.h>
-
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define BENCH_SLOTS 4
+#define BENCH_OUT_SLOTS 4
+#define BENCH_IN_SLOTS 2
 #define BENCH_XFER PS5DISP_XFER_SIZE
 #define BENCH_HDR PS5DISP_HDR_SIZE
 #define BENCH_PAYLOAD (BENCH_XFER - BENCH_HDR)
+#define BENCH_TIMEOUT_MS 5000u
 
 struct options {
   double seconds;
   double wait_seconds;
+  int rtt_probes;
   const char *dev_path;
+  const char *sim_usb;
   int quiet;
-};
-
-struct found_dev {
-  char path[256];
-  uint8_t config_value;
-  uint8_t interface_num;
-  uint8_t ep_out_addr;
-  uint8_t ep_out_num;
-  uint8_t ep_in_addr;
-  uint16_t ep_out_mps;
-  uint16_t ep_in_mps;
-  uint16_t vendor;
-  uint16_t product;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -54,490 +42,332 @@ static uint64_t mono_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static uint16_t rd16(const uint8_t *p) {
-  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static int parse_config(const uint8_t *buf, size_t len, uint8_t *cfg_value,
-                        uint8_t *iface_out, uint8_t *ep_out_addr,
-                        uint16_t *ep_out_mps, uint8_t *ep_in_addr,
-                        uint16_t *ep_in_mps) {
-  size_t off = 0;
-  int in_target = 0;
-  int have_out = 0, have_in = 0, have_cfg = 0, have_iface = 0;
-  uint8_t out_addr = 0, in_addr = 0;
-  uint16_t out_mps = 0, in_mps = 0;
-  uint8_t cfg = 0, iface = 0;
-
-  while (off + 2 <= len) {
-    uint8_t blen = buf[off];
-    uint8_t btype = buf[off + 1];
-    if (blen < 2 || off + blen > len) break;
-    if (btype == UDESC_CONFIG && blen >= 9) {
-      cfg = buf[off + 5];
-      have_cfg = 1;
-      in_target = 0;
-    } else if (btype == UDESC_INTERFACE && blen >= 9) {
-      uint8_t num = buf[off + 2];
-      uint8_t alt = buf[off + 3];
-      uint8_t nep = buf[off + 4];
-      uint8_t cls = buf[off + 5];
-      uint8_t sub = buf[off + 6];
-      uint8_t proto = buf[off + 7];
-      in_target = (alt == 0 && cls == 0xff && sub == 0x55 && proto == 0x01);
-      if (in_target) {
-        (void)nep;
-        iface = num;
-        have_iface = 1;
-        have_out = have_in = 0;
-      }
-    } else if (btype == UDESC_ENDPOINT && blen >= 7 && in_target) {
-      uint8_t addr = buf[off + 2];
-      uint8_t attr = buf[off + 3];
-      uint16_t mps = rd16(buf + off + 4);
-      if ((attr & 0x03) != UE_BULK) {
-        /* ignore non-bulk endpoints */
-      } else if ((addr & 0x80) == 0) {
-        out_addr = addr;
-        out_mps = mps;
-        have_out = 1;
-      } else {
-        in_addr = addr;
-        in_mps = mps;
-        have_in = 1;
-      }
-    }
-    off += blen;
-  }
-  if (!have_cfg || !have_iface || !have_out || !have_in) return 0;
-  *cfg_value = cfg;
-  *iface_out = iface;
-  *ep_out_addr = out_addr;
-  *ep_out_mps = out_mps;
-  *ep_in_addr = in_addr;
-  *ep_in_mps = in_mps;
-  return 1;
-}
-
-static int try_node(const char *path, struct found_dev *found, int verbose) {
-  int fd = open(path, O_RDWR);
-  if (fd < 0) return 0;
-
-  struct usb_device_descriptor dd;
-  memset(&dd, 0, sizeof(dd));
-  if (ioctl(fd, USB_GET_DEVICE_DESC, &dd) != 0) {
-    close(fd);
-    return 0;
-  }
-
-  int ncfg = dd.bNumConfigurations ? (int)dd.bNumConfigurations : 1;
-  if (verbose) {
-    fprintf(stderr,
-            "ps5disp-bench: candidate %s vid=%04x pid=%04x configs=%d\n", path,
-            (unsigned)rd16(dd.idVendor), (unsigned)rd16(dd.idProduct), ncfg);
-  }
-
-  for (int ci = 0; ci < ncfg && ci < 8; ++ci) {
-    uint8_t head[9];
-    memset(head, 0, sizeof(head));
-    struct usb_gen_descriptor gd;
-    memset(&gd, 0, sizeof(gd));
-    gd.ugd_data = head;
-    gd.ugd_maxlen = sizeof(head);
-    gd.ugd_config_index = (uint8_t)ci;
-    if (ioctl(fd, USB_GET_FULL_DESC, &gd) != 0) continue;
-    uint16_t total = rd16(head + 2);
-    if (total < sizeof(head) || total > 4096) continue;
-
-    uint8_t *desc = malloc(total);
-    if (!desc) continue;
-    memset(desc, 0, total);
-    memset(&gd, 0, sizeof(gd));
-    gd.ugd_data = desc;
-    gd.ugd_maxlen = total;
-    gd.ugd_config_index = (uint8_t)ci;
-    if (ioctl(fd, USB_GET_FULL_DESC, &gd) != 0) {
-      free(desc);
-      continue;
-    }
-
-    uint8_t cfg = 0, iface = 0, out_addr = 0, in_addr = 0;
-    uint16_t out_mps = 0, in_mps = 0;
-    int ok = parse_config(desc, total, &cfg, &iface, &out_addr, &out_mps,
-                          &in_addr, &in_mps);
-    free(desc);
-    if (!ok) continue;
-
-    memset(found, 0, sizeof(*found));
-    snprintf(found->path, sizeof(found->path), "%s", path);
-    found->config_value = cfg;
-    found->interface_num = iface;
-    found->ep_out_addr = out_addr;
-    found->ep_out_num = (uint8_t)(out_addr & 0x0f);
-    found->ep_in_addr = in_addr;
-    found->ep_out_mps = out_mps;
-    found->ep_in_mps = in_mps;
-    found->vendor = rd16(dd.idVendor);
-    found->product = rd16(dd.idProduct);
-
-    struct usb_device_info info;
-    memset(&info, 0, sizeof(info));
-    if (ioctl(fd, USB_GET_DEVICEINFO, &info) == 0) {
-      fprintf(stderr,
-              "ps5disp-bench: matched %s vendor=\"%s\" product=\"%s\" "
-              "speed=%u\n",
-              path, info.udi_vendor, info.udi_product, (unsigned)info.udi_speed);
-    } else {
-      fprintf(stderr, "ps5disp-bench: matched %s\n", path);
-    }
-    fprintf(stderr,
-            "ps5disp-bench: config=%u iface=%u bulk_out=0x%02x(mps=%u) "
-            "bulk_in=0x%02x(mps=%u)\n",
-            (unsigned)cfg, (unsigned)iface, (unsigned)out_addr,
-            (unsigned)out_mps, (unsigned)in_addr, (unsigned)in_mps);
-    close(fd);
-    return 1;
-  }
-  close(fd);
-  return 0;
-}
-
-static void add_node(char nodes[][256], int *count, int max, const char *path) {
-  for (int i = 0; i < *count; ++i) {
-    if (!strcmp(nodes[i], path)) return;
-  }
-  if (*count >= max) return;
-  snprintf(nodes[*count], 256, "%s", path);
-  (*count)++;
-}
-
-static void scan_directory(char nodes[][256], int *count, int max,
-                           const char *dirpath, int usb_dir) {
-  DIR *dir = opendir(dirpath);
-  if (!dir) return;
-  struct dirent *de;
-  while ((de = readdir(dir))) {
-    const char *name = de->d_name;
-    if (name[0] == '.') continue;
-    int match = 0;
-    if (usb_dir) {
-      if (!strncmp(name, "ugen", 4) && strchr(name, '.')) match = 1;
-      size_t nl = strlen(name);
-      if (nl >= 5 && !strcmp(name + nl - 2, ".0")) {
-        const char *d1 = strchr(name, '.');
-        if (d1 && strchr(d1 + 1, '.')) match = 1;
-      }
-    } else {
-      if (!strncmp(name, "ugen", 4) && strchr(name, '.')) match = 1;
-    }
-    if (!match) continue;
-    char full[256];
-    int n = snprintf(full, sizeof(full), "%s/%s", dirpath, name);
-    if (n < 0 || (size_t)n >= sizeof(full)) continue;
-    struct stat st;
-    if (stat(full, &st) != 0 || !S_ISCHR(st.st_mode)) continue;
-    add_node(nodes, count, max, full);
-  }
-  closedir(dir);
-}
-
-static void scan_usbctl(char nodes[][256], int *count, int max) {
-  int fd = open("/dev/usbctl", O_RDONLY);
-  if (fd < 0) return;
-  uint32_t start = 0;
-  for (int page = 0; page < 8; ++page) {
-    uint8_t buf[1024];
-    memset(buf, 0, sizeof(buf));
-    struct usb_read_dir rd;
-    memset(&rd, 0, sizeof(rd));
-    rd.urd_data = buf;
-    rd.urd_startentry = start;
-    rd.urd_maxlen = sizeof(buf);
-    if (ioctl(fd, USB_READ_DIR, &rd) != 0) break;
-    uint8_t *p = buf;
-    int entries = 0;
-    while (p + 2 <= buf + sizeof(buf) && p[0]) {
-      uint8_t rec = p[0];
-      if (rec < 2 || p + rec > buf + sizeof(buf)) break;
-      const char *src = (const char *)(p + 1);
-      if (!strncmp(src, "ugen", 4)) {
-        char full[256];
-        int n = snprintf(full, sizeof(full), "/dev/%s", src);
-        if (n > 0 && (size_t)n < sizeof(full)) {
-          struct stat st;
-          if (stat(full, &st) == 0 && S_ISCHR(st.st_mode))
-            add_node(nodes, count, max, full);
-        }
-      }
-      p += rec;
-      entries++;
-    }
-    if (!entries) break;
-    start += (uint32_t)entries;
-  }
-  close(fd);
-}
-
-static int discover(struct found_dev *found, const struct options *opt) {
-  char nodes[128][256];
-  if (opt->dev_path) {
-    if (try_node(opt->dev_path, found, !opt->quiet)) return 0;
-    return -1;
-  }
-  uint64_t start = mono_ns();
-  uint64_t limit = (uint64_t)(opt->wait_seconds * 1e9);
-  int announced = 0;
-  while (!g_stop) {
-    int cnt = 0;
-    memset(nodes, 0, sizeof(nodes));
-    scan_directory(nodes, &cnt, 128, "/dev/usb", 1);
-    scan_directory(nodes, &cnt, 128, "/dev", 0);
-    scan_usbctl(nodes, &cnt, 128);
-    if (!announced && !opt->quiet) {
-      fprintf(stderr, "ps5disp-bench: scanning %d candidate node(s)\n", cnt);
-      announced = 1;
-    }
-    for (int i = 0; i < cnt; ++i) {
-      if (try_node(nodes[i], found, 0)) return 0;
-    }
-    if (mono_ns() - start >= limit) break;
-    usleep(250 * 1000);
-  }
-  return -1;
-}
-
-static int submit_slot(int fd, struct usb_fs_endpoint *eps, int slot) {
-  eps[slot].nFrames = 1;
-  eps[slot].aFrames = 0;
-  eps[slot].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
-  eps[slot].timeout = USB_FS_TIMEOUT_NONE;
-  eps[slot].status = 0;
-  struct usb_fs_start st;
-  memset(&st, 0, sizeof(st));
-  st.ep_index = (uint8_t)slot;
-  if (ioctl(fd, USB_FS_START, &st) != 0) return -1;
-  return 0;
-}
-
-static void fill_payload(uint8_t *buf) {
-  uint32_t x = 0x9e3779b9u;
-  for (uint32_t i = BENCH_HDR; i < BENCH_XFER; ++i) {
+static void fill_payload_seeded(uint8_t *buf, uint32_t offset, uint32_t len,
+                                uint32_t seed) {
+  uint32_t x = seed ? seed : 0x9e3779b9u;
+  for (uint32_t i = 0; i < len; ++i) {
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    buf[i] = (uint8_t)(x & 0xffu);
+    buf[offset + i] = (uint8_t)(x & 0xffu);
   }
 }
 
-static void put_frame_header(uint8_t *buf, uint64_t seq, uint64_t now,
-                             uint32_t crc) {
+static void put_frame_header(uint8_t *buf, uint16_t flags, uint64_t seq,
+                             uint32_t payload_len, uint64_t now, uint32_t crc) {
   struct ps5disp_hdr h;
   h.magic = PS5DISP_MAGIC;
   h.version = PS5DISP_VERSION;
-  h.flags = PS5DISP_FLAG_NONE;
+  h.flags = flags;
   h.seq = seq;
-  h.payload_len = BENCH_PAYLOAD;
+  h.payload_len = payload_len;
   h.crc32 = crc;
   h.timestamp_ns = now;
   ps5disp_hdr_encode(buf, &h);
 }
 
-static int run_bench(const struct found_dev *f, const struct options *opt) {
-  int ctrl = open(f->path, O_RDWR);
-  if (ctrl < 0) {
-    fprintf(stderr, "ps5disp-bench: open control %s: %s\n", f->path,
-            strerror(errno));
-    return 1;
-  }
-  int data = open(f->path, O_RDWR);
-  if (data < 0) {
-    fprintf(stderr, "ps5disp-bench: open data %s: %s\n", f->path,
-            strerror(errno));
-    close(ctrl);
-    return 1;
-  }
+static void load_env_and_stdin_opts(struct options *opt) {
+  const char *env;
+  if ((env = getenv("PS5DISP_SECONDS")) && env[0])
+    opt->seconds = strtod(env, NULL);
+  if ((env = getenv("PS5DISP_WAIT")) && env[0])
+    opt->wait_seconds = strtod(env, NULL);
+  if ((env = getenv("PS5DISP_RTT")) && env[0])
+    opt->rtt_probes = (int)strtol(env, NULL, 10);
+  if ((env = getenv("PS5DISP_DEV")) && env[0]) opt->dev_path = env;
 
-  int active_cfg = 0;
-  if (ioctl(ctrl, USB_GET_CONFIG, &active_cfg) != 0) {
-    fprintf(stderr, "ps5disp-bench: USB_GET_CONFIG: %s\n", strerror(errno));
-    close(data);
-    close(ctrl);
-    return 1;
-  }
-  if (active_cfg != (int)f->config_value) {
-    int want = (int)f->config_value;
-    if (ioctl(ctrl, USB_SET_CONFIG, &want) != 0) {
-      fprintf(stderr, "ps5disp-bench: USB_SET_CONFIG(%d): %s\n", want,
-              strerror(errno));
-      close(data);
-      close(ctrl);
-      return 1;
-    }
-    fprintf(stderr, "ps5disp-bench: set configuration %d\n", want);
-  }
-
-  struct usb_fs_endpoint eps[BENCH_SLOTS];
-  memset(eps, 0, sizeof(eps));
-  struct usb_fs_init init;
-  memset(&init, 0, sizeof(init));
-  init.pEndpoints = eps;
-  init.ep_index_max = BENCH_SLOTS;
-  if (ioctl(data, USB_FS_INIT, &init) != 0) {
-    fprintf(stderr, "ps5disp-bench: USB_FS_INIT: %s\n", strerror(errno));
-    close(data);
-    close(ctrl);
-    return 1;
-  }
-
-  uint8_t *bufs[BENCH_SLOTS];
-  void *frame_ptrs[BENCH_SLOTS][1];
-  uint32_t frame_lens[BENCH_SLOTS][1];
-  uint32_t frame_crc[BENCH_SLOTS];
-  memset(bufs, 0, sizeof(bufs));
-  int failed = 0;
-
-  for (int i = 0; i < BENCH_SLOTS; ++i) {
-    void *mem = NULL;
-    if (posix_memalign(&mem, 4096, BENCH_XFER) != 0 || !mem) {
-      fprintf(stderr, "ps5disp-bench: buffer allocation failed\n");
-      failed = 1;
-      break;
-    }
-    bufs[i] = mem;
-    fill_payload(bufs[i]);
-    frame_crc[i] = ps5disp_crc32(bufs[i] + BENCH_HDR, BENCH_PAYLOAD);
-    frame_ptrs[i][0] = bufs[i];
-    frame_lens[i][0] = BENCH_XFER;
-
-    struct usb_fs_open op;
-    memset(&op, 0, sizeof(op));
-    op.max_bufsize = BENCH_XFER;
-    op.max_frames = 1;
-    op.ep_index = (uint8_t)i;
-    op.ep_no = f->ep_out_num;
-    if (ioctl(data, USB_FS_OPEN, &op) != 0) {
-      fprintf(stderr, "ps5disp-bench: USB_FS_OPEN slot %d: %s\n", i,
-              strerror(errno));
-      failed = 1;
-      break;
-    }
-    fprintf(stderr,
-            "ps5disp-bench: slot %d open ep_no=%u max_bufsize=%u "
-            "max_packet=%u max_frames=%u\n",
-            i, (unsigned)f->ep_out_num, (unsigned)op.max_bufsize,
-            (unsigned)op.max_packet_length, (unsigned)op.max_frames);
-    if (op.max_bufsize < BENCH_XFER) {
-      fprintf(stderr, "ps5disp-bench: slot %d buffer too small (%u < %u)\n", i,
-              (unsigned)op.max_bufsize, (unsigned)BENCH_XFER);
-      failed = 1;
-      break;
-    }
-    eps[i].ppBuffer = frame_ptrs[i];
-    eps[i].pLength = frame_lens[i];
-  }
-
-  int opened = 0;
-  while (opened < BENCH_SLOTS && bufs[opened]) opened++;
-
-  uint64_t seq = 0;
-  if (!failed) {
-    for (int i = 0; i < BENCH_SLOTS; ++i) {
-      put_frame_header(bufs[i], seq++, mono_ns(), frame_crc[i]);
-      if (submit_slot(data, eps, i) != 0) {
-        fprintf(stderr, "ps5disp-bench: initial USB_FS_START slot %d: %s\n", i,
-                strerror(errno));
-        failed = 1;
-        break;
+  /* Allow passing options over `prospero-deploy -i` stdin (e.g. "seconds=10 rtt=200\n"). */
+  if (!isatty(STDIN_FILENO)) {
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+      char line[256];
+      ssize_t n = read(STDIN_FILENO, line, sizeof(line) - 1);
+      if (n > 0) {
+        line[n] = '\0';
+        char *save = NULL;
+        for (char *tok = strtok_r(line, " \t\r\n", &save); tok;
+             tok = strtok_r(NULL, " \t\r\n", &save)) {
+          if (!strncmp(tok, "seconds=", 8))
+            opt->seconds = strtod(tok + 8, NULL);
+          else if (!strncmp(tok, "wait=", 5))
+            opt->wait_seconds = strtod(tok + 5, NULL);
+          else if (!strncmp(tok, "rtt=", 4))
+            opt->rtt_probes = (int)strtol(tok + 4, NULL, 10);
+          else if (!strcmp(tok, "quiet=1"))
+            opt->quiet = 1;
+        }
       }
     }
   }
+}
 
-  uint64_t frames = 0, bytes = 0;
+static int print_final(const struct options *opt, double elapsed,
+                       uint64_t frames, uint64_t bytes, uint64_t xfer_errors,
+                       uint64_t short_frames, uint64_t complete_errors,
+                       int detached, int failed, int rtt_ok, int rtt_bad,
+                       const struct ps5disp_lat_tracker *rtt_us) {
+  double mbps = elapsed > 0.0 ? (double)bytes * 8.0 / (elapsed * 1e6) : 0.0;
+  struct ps5disp_lat_summary ls;
+  ps5disp_lat_summary(rtt_us, &ls);
+
+  if (opt->rtt_probes > 0) {
+    fprintf(stderr,
+            "RTT probes=%d ok=%d bad=%d p50_us=%u p95_us=%u p99_us=%u max_us=%u\n",
+            opt->rtt_probes, rtt_ok, rtt_bad, ls.p50_us, ls.p95_us, ls.p99_us,
+            ls.max_us);
+  }
+
+  int rtt_pass = (opt->rtt_probes <= 0) ||
+                 (rtt_ok == opt->rtt_probes && rtt_bad == 0);
+  int pass = !failed && !detached && frames > 0 && xfer_errors == 0 &&
+             short_frames == 0 && complete_errors == 0 && !g_stop &&
+             mbps > 150.0 && rtt_pass;
+
+  fprintf(stderr,
+          "SUMMARY role=bench seconds=%.3f frames=%llu bytes=%llu mbps=%.2f "
+          "xfer_errors=%llu short=%llu complete_errors=%llu detached=%d "
+          "rtt_ok=%d rtt_bad=%d rtt_p95_us=%u\n",
+          elapsed, (unsigned long long)frames, (unsigned long long)bytes, mbps,
+          (unsigned long long)xfer_errors, (unsigned long long)short_frames,
+          (unsigned long long)complete_errors, detached, rtt_ok, rtt_bad,
+          ls.p95_us);
+  fprintf(stderr,
+          "GATE role=bench pass=%d throughput_mbps=%.2f rtt_ok=%d rtt_bad=%d\n",
+          pass, mbps, rtt_ok, rtt_bad);
+  return pass ? 0 : 1;
+}
+
+#if defined(PS5DISP_HOST_SIM)
+static int run_sim_bench(const struct options *opt) {
+  int fd = -1;
+  uint64_t wait_start = mono_ns();
+  uint64_t wait_lim = (uint64_t)(opt->wait_seconds * 1e9);
+  while (!g_stop) {
+    fd = ps5disp_sim_connect(opt->sim_usb);
+    if (fd >= 0) break;
+    if (mono_ns() - wait_start >= wait_lim) {
+      fprintf(stderr, "ps5disp-bench: connect sim-usb %s failed: %s\n",
+              opt->sim_usb, strerror(errno));
+      return 1;
+    }
+    usleep(50 * 1000);
+  }
+  if (fd < 0) return 1;
+
+  uint8_t *tx_bufs[BENCH_OUT_SLOTS];
+  uint32_t tx_crc[BENCH_OUT_SLOTS];
+  for (int i = 0; i < BENCH_OUT_SLOTS; ++i) {
+    tx_bufs[i] = malloc(BENCH_XFER);
+    if (!tx_bufs[i]) {
+      for (int j = 0; j < i; ++j) free(tx_bufs[j]);
+      close(fd);
+      return 1;
+    }
+    fill_payload_seeded(tx_bufs[i], BENCH_HDR, BENCH_PAYLOAD,
+                        0x9e3779b9u ^ ((uint32_t)(i + 1) * 0x85ebca6bu));
+    tx_crc[i] = ps5disp_crc32(tx_bufs[i] + BENCH_HDR, BENCH_PAYLOAD);
+  }
+
+  uint64_t seq = 0, frames = 0, bytes = 0;
   uint64_t xfer_errors = 0, short_frames = 0, complete_errors = 0;
+  int detached = 0, failed = 0;
   uint64_t start_ns = mono_ns();
   uint64_t last_report = start_ns;
-  int detached = 0;
+  int slot = 0;
 
+  while (!g_stop) {
+    put_frame_header(tx_bufs[slot], PS5DISP_FLAG_NONE, seq++, BENCH_PAYLOAD,
+                     mono_ns(), tx_crc[slot]);
+    int sent = ps5disp_sim_wire_send_blocking(fd, tx_bufs[slot], BENCH_XFER,
+                                              (int)BENCH_TIMEOUT_MS);
+    if (sent != (int)BENCH_XFER) {
+      xfer_errors++;
+      detached = 1;
+      break;
+    }
+    frames++;
+    bytes += (uint64_t)sent;
+    slot = (slot + 1) % BENCH_OUT_SLOTS;
+
+    uint64_t now = mono_ns();
+    if (now - last_report >= 1000000000ull && !opt->quiet) {
+      double el = (double)(now - start_ns) / 1e9;
+      fprintf(stderr, "ps5disp-bench: t=%.1fs frames=%llu mbps=%.2f\n", el,
+              (unsigned long long)frames,
+              el > 0.0 ? (double)bytes * 8.0 / (el * 1e6) : 0.0);
+      last_report = now;
+    }
+    if ((double)(now - start_ns) >= opt->seconds * 1e9) break;
+  }
+
+  double elapsed = (double)(mono_ns() - start_ns) / 1e9;
+
+  /* RTT echo phase (small 1056-byte frames exercising short packet + Bulk IN). */
+  struct ps5disp_lat_tracker rtt_us;
+  ps5disp_lat_reset(&rtt_us);
+  int rtt_ok = 0, rtt_bad = 0;
+  uint8_t *probe_buf = malloc(BENCH_XFER);
+  uint8_t *reply_buf = malloc(BENCH_XFER);
+  if (probe_buf && reply_buf && !detached && !g_stop) {
+    for (int i = 0; i < opt->rtt_probes && !g_stop; ++i) {
+      fill_payload_seeded(probe_buf, BENCH_HDR, PS5DISP_RTT_PROBE_PAYLOAD,
+                          0x12345678u + (uint32_t)i);
+      uint64_t t0 = mono_ns();
+      uint64_t pseq = (uint64_t)i;
+      size_t plen = ps5disp_frame_encode(
+          probe_buf, BENCH_XFER, PS5DISP_FLAG_ECHO_REQ, pseq, t0,
+          probe_buf + BENCH_HDR, PS5DISP_RTT_PROBE_PAYLOAD);
+      uint32_t want_crc = ps5disp_getle32(probe_buf + 20);
+      if (plen == 0 ||
+          ps5disp_sim_wire_send_blocking(fd, probe_buf, (uint32_t)plen,
+                                         2000) != (int)plen) {
+        rtt_bad++;
+        break;
+      }
+      int rlen = ps5disp_sim_wire_recv_blocking(fd, reply_buf, BENCH_XFER, 2000);
+      uint64_t t1 = mono_ns();
+      struct ps5disp_hdr rh;
+      if (rlen == (int)plen &&
+          ps5disp_frame_check(reply_buf, (size_t)rlen, &rh) ==
+              PS5DISP_PARSE_OK &&
+          (rh.flags & PS5DISP_FLAG_ECHO_REP) && rh.seq == pseq &&
+          rh.timestamp_ns == t0 && rh.crc32 == want_crc) {
+        uint64_t us = (t1 >= t0) ? (t1 - t0) / 1000ull : 0;
+        ps5disp_lat_add(&rtt_us, us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+        rtt_ok++;
+      } else {
+        rtt_bad++;
+      }
+    }
+
+    /* Send graceful end-of-stream marker. */
+    size_t elen = ps5disp_frame_encode(probe_buf, BENCH_XFER,
+                                       PS5DISP_FLAG_END_STREAM, seq++,
+                                       mono_ns(), NULL, 0);
+    if (elen > 0)
+      ps5disp_sim_wire_send_blocking(fd, probe_buf, (uint32_t)elen, 1000);
+  }
+  free(probe_buf);
+  free(reply_buf);
+  for (int i = 0; i < BENCH_OUT_SLOTS; ++i) free(tx_bufs[i]);
+  close(fd);
+  return print_final(opt, elapsed, frames, bytes, xfer_errors, short_frames,
+                     complete_errors, detached, failed, rtt_ok, rtt_bad,
+                     &rtt_us);
+}
+#endif
+
+#if !defined(PS5DISP_HOST_SIM)
+static int run_ps5_bench(const struct ps5_usb_dev *d,
+                         const struct options *opt) {
+  struct ps5_usb_session sess;
+  if (ps5_usb_session_open(&sess, d, BENCH_OUT_SLOTS, BENCH_IN_SLOTS,
+                           BENCH_XFER, BENCH_TIMEOUT_MS) != 0) {
+    return 1;
+  }
+
+  uint32_t slot_crc[BENCH_OUT_SLOTS];
+  for (int i = 0; i < sess.n_out; ++i) {
+    fill_payload_seeded(sess.slots[i].buf, BENCH_HDR, BENCH_PAYLOAD,
+                        0x9e3779b9u ^ ((uint32_t)(i + 1) * 0x85ebca6bu));
+    slot_crc[i] = ps5disp_crc32(sess.slots[i].buf + BENCH_HDR, BENCH_PAYLOAD);
+  }
+
+  uint64_t seq = 0, frames = 0, bytes = 0;
+  uint64_t xfer_errors = 0, short_frames = 0, complete_errors = 0;
+  int failed = 0, detached = 0;
+
+  for (int i = 0; i < sess.n_out; ++i) {
+    put_frame_header(sess.slots[i].buf, PS5DISP_FLAG_NONE, seq++, BENCH_PAYLOAD,
+                     mono_ns(), slot_crc[i]);
+    if (ps5_usb_submit_out(&sess, i, NULL, BENCH_XFER,
+                           (uint16_t)BENCH_TIMEOUT_MS) != 0) {
+      fprintf(stderr, "ps5disp-bench: initial OUT submit slot %d: %s\n", i,
+              strerror(errno));
+      failed = 1;
+      break;
+    }
+  }
+
+  uint64_t start_ns = mono_ns();
+  uint64_t last_report = start_ns;
   if (!failed) {
     fprintf(stderr,
-            "ps5disp-bench: streaming %d slots x %u bytes for %.1fs\n",
-            BENCH_SLOTS, (unsigned)BENCH_XFER, opt->seconds);
+            "ps5disp-bench: streaming %d OUT slots x %u bytes for %.1fs "
+            "(speed=%s fallback=%d)\n",
+            sess.n_out, (unsigned)BENCH_XFER, opt->seconds,
+            ps5_usb_speed_str(d->speed), sess.single_slot_fallback);
   }
 
   while (!failed && !g_stop) {
     struct pollfd pfd;
-    pfd.fd = data;
+    pfd.fd = sess.data_fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
     int pr = poll(&pfd, 1, 5);
     if (pr < 0) {
       if (errno == EINTR) continue;
-      fprintf(stderr, "ps5disp-bench: poll: %s\n", strerror(errno));
       detached = 1;
       break;
     }
     if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-      fprintf(stderr, "ps5disp-bench: device poll revents=0x%x\n",
-              (unsigned)pfd.revents);
       detached = 1;
       break;
     }
 
     for (;;) {
-      struct usb_fs_complete c;
-      memset(&c, 0, sizeof(c));
-      if (ioctl(data, USB_FS_COMPLETE, &c) != 0) {
-        if (errno == EBUSY) break;
-        if (errno == EINTR) continue;
-        fprintf(stderr, "ps5disp-bench: USB_FS_COMPLETE: %s\n",
-                strerror(errno));
+      int is_in = 0, idx = 0, st = 0;
+      uint32_t actual = 0;
+      const uint8_t *rx = NULL;
+      int rc = ps5_usb_complete(&sess, &is_in, &idx, &actual, &st, &rx);
+      if (rc == 0) break;
+      if (rc < 0) {
         complete_errors++;
         detached = 1;
         break;
       }
-      if (c.ep_index >= BENCH_SLOTS) {
-        fprintf(stderr, "ps5disp-bench: bad ep_index %u\n",
-                (unsigned)c.ep_index);
-        xfer_errors++;
-        continue;
-      }
-      int slot = c.ep_index;
-      if (eps[slot].status != 0) {
-        fprintf(stderr, "ps5disp-bench: slot %d transfer status=%d\n", slot,
-                eps[slot].status);
+      if (st != USB_ERR_NORMAL_COMPLETION) {
+        fprintf(stderr, "ps5disp-bench: slot %d status=%s(%d)\n", idx,
+                ps5_usb_err_str(st), st);
+        if (st == USB_ERR_STALLED) ps5_usb_clear_stall(&sess, idx);
         xfer_errors++;
         failed = 1;
         break;
       }
-      uint32_t actual = frame_lens[slot][0];
+      if (is_in) continue;
       if (actual != BENCH_XFER) {
         short_frames++;
-        fprintf(stderr, "ps5disp-bench: slot %d short actual=%u\n", slot,
+        fprintf(stderr, "ps5disp-bench: slot %d short actual=%u\n", idx,
                 (unsigned)actual);
       }
       frames++;
       bytes += actual;
 
-      put_frame_header(bufs[slot], seq++, mono_ns(), frame_crc[slot]);
-      frame_lens[slot][0] = BENCH_XFER;
-      if (submit_slot(data, eps, slot) != 0) {
-        fprintf(stderr, "ps5disp-bench: USB_FS_START slot %d: %s\n", slot,
-                strerror(errno));
-        xfer_errors++;
-        failed = 1;
-        break;
+      uint64_t now = mono_ns();
+      if ((double)(now - start_ns) < opt->seconds * 1e9 && !g_stop) {
+        put_frame_header(sess.slots[idx].buf, PS5DISP_FLAG_NONE, seq++,
+                         BENCH_PAYLOAD, now, slot_crc[idx]);
+        if (ps5_usb_submit_out(&sess, idx, NULL, BENCH_XFER,
+                               (uint16_t)BENCH_TIMEOUT_MS) != 0) {
+          xfer_errors++;
+          failed = 1;
+          break;
+        }
       }
     }
     if (detached) break;
 
     uint64_t now = mono_ns();
     if (now - last_report >= 1000000000ull) {
-      double elapsed = (double)(now - start_ns) / 1e9;
-      double mbps = elapsed > 0.0 ? (double)bytes * 8.0 / (elapsed * 1e6) : 0.0;
+      double el = (double)(now - start_ns) / 1e9;
       if (!opt->quiet) {
         fprintf(stderr,
                 "ps5disp-bench: t=%.1fs frames=%llu mbps=%.2f errors=%llu\n",
-                elapsed, (unsigned long long)frames, mbps,
+                el, (unsigned long long)frames,
+                el > 0.0 ? (double)bytes * 8.0 / (el * 1e6) : 0.0,
                 (unsigned long long)xfer_errors);
       }
       last_report = now;
@@ -545,46 +375,110 @@ static int run_bench(const struct found_dev *f, const struct options *opt) {
     if ((double)(now - start_ns) >= opt->seconds * 1e9) break;
   }
 
-  uint64_t end_ns = mono_ns();
-  double elapsed = (double)(end_ns - start_ns) / 1e9;
-  double mbps = elapsed > 0.0 ? (double)bytes * 8.0 / (elapsed * 1e6) : 0.0;
+  double elapsed = (double)(mono_ns() - start_ns) / 1e9;
 
-  for (int i = 0; i < opened; ++i) {
-    struct usb_fs_stop stop;
-    memset(&stop, 0, sizeof(stop));
-    stop.ep_index = (uint8_t)i;
-    ioctl(data, USB_FS_STOP, &stop);
+  /* Drain any remaining in-flight OUT slots before RTT phase. */
+  uint64_t drain_deadline = mono_ns() + 2000000000ull;
+  while (!detached && mono_ns() < drain_deadline) {
+    int inflight = 0;
+    for (int i = 0; i < sess.n_out; ++i)
+      if (sess.slots[i].in_flight) inflight++;
+    if (!inflight) break;
+    struct pollfd pfd = {.fd = sess.data_fd, .events = POLLIN, .revents = 0};
+    poll(&pfd, 1, 20);
+    int is_in = 0, idx = 0, st = 0;
+    uint32_t actual = 0;
+    const uint8_t *rx = NULL;
+    while (ps5_usb_complete(&sess, &is_in, &idx, &actual, &st, &rx) > 0) {
+      if (!is_in && st == USB_ERR_NORMAL_COMPLETION) {
+        frames++;
+        bytes += actual;
+      }
+    }
   }
-  for (int i = 0; i < opened; ++i) {
-    struct usb_fs_close cl;
-    memset(&cl, 0, sizeof(cl));
-    cl.ep_index = (uint8_t)i;
-    ioctl(data, USB_FS_CLOSE, &cl);
-  }
-  struct usb_fs_uninit uninit;
-  memset(&uninit, 0, sizeof(uninit));
-  ioctl(data, USB_FS_UNINIT, &uninit);
-  for (int i = 0; i < opened; ++i) free(bufs[i]);
-  close(data);
-  close(ctrl);
 
-  int pass = !failed && !detached && frames > 0 && xfer_errors == 0 &&
-             short_frames == 0 && complete_errors == 0 && !g_stop &&
-             mbps > 150.0;
-  fprintf(stderr,
-          "SUMMARY role=bench seconds=%.3f frames=%llu bytes=%llu mbps=%.2f "
-          "xfer_errors=%llu short=%llu complete_errors=%llu detached=%d\n",
-          elapsed, (unsigned long long)frames, (unsigned long long)bytes, mbps,
-          (unsigned long long)xfer_errors, (unsigned long long)short_frames,
-          (unsigned long long)complete_errors, detached);
-  fprintf(stderr, "GATE role=bench pass=%d throughput_mbps=%.2f\n", pass,
-          mbps);
-  return pass ? 0 : 1;
+  /* RTT echo phase over Bulk OUT + Bulk IN. */
+  struct ps5disp_lat_tracker rtt_us;
+  ps5disp_lat_reset(&rtt_us);
+  int rtt_ok = 0, rtt_bad = 0;
+  if (!failed && !detached && !g_stop && sess.n_in > 0 && opt->rtt_probes > 0) {
+    for (int i = 0; i < opt->rtt_probes && !g_stop; ++i) {
+      uint8_t *pbuf = sess.slots[0].buf;
+      fill_payload_seeded(pbuf, BENCH_HDR, PS5DISP_RTT_PROBE_PAYLOAD,
+                          0x12345678u + (uint32_t)i);
+      uint64_t t0 = mono_ns();
+      uint64_t pseq = (uint64_t)i;
+      size_t plen = ps5disp_frame_encode(
+          pbuf, BENCH_XFER, PS5DISP_FLAG_ECHO_REQ, pseq, t0, pbuf + BENCH_HDR,
+          PS5DISP_RTT_PROBE_PAYLOAD);
+      uint32_t want_crc = ps5disp_getle32(pbuf + 20);
+
+      if (ps5_usb_submit_in(&sess, 0, BENCH_XFER, 2000u) != 0 ||
+          ps5_usb_submit_out(&sess, 0, NULL, (uint32_t)plen, 2000u) != 0) {
+        rtt_bad++;
+        break;
+      }
+      int got_reply = 0;
+      int out_done = 0;
+      uint64_t pdead = mono_ns() + 2500000000ull;
+      while ((!got_reply || !out_done) && mono_ns() < pdead && !g_stop) {
+        struct pollfd pfd = {.fd = sess.data_fd, .events = POLLIN, .revents = 0};
+        poll(&pfd, 1, 10);
+        int is_in = 0, idx = 0, st = 0;
+        uint32_t actual = 0;
+        const uint8_t *rx = NULL;
+        while (ps5_usb_complete(&sess, &is_in, &idx, &actual, &st, &rx) > 0) {
+          if (!is_in) {
+            out_done = 1;
+          } else {
+            uint64_t t1 = mono_ns();
+            struct ps5disp_hdr rh;
+            if (st == USB_ERR_NORMAL_COMPLETION && actual == (uint32_t)plen &&
+                ps5disp_frame_check(rx, actual, &rh) == PS5DISP_PARSE_OK &&
+                (rh.flags & PS5DISP_FLAG_ECHO_REP) && rh.seq == pseq &&
+                rh.timestamp_ns == t0 && rh.crc32 == want_crc) {
+              uint64_t us = (t1 >= t0) ? (t1 - t0) / 1000ull : 0;
+              ps5disp_lat_add(&rtt_us,
+                              us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+              rtt_ok++;
+            } else {
+              rtt_bad++;
+            }
+            got_reply = 1;
+          }
+        }
+      }
+      if (!got_reply) rtt_bad++;
+    }
+  }
+
+  /* Send graceful END_STREAM frame if OUT slot 0 is free. */
+  if (!detached && sess.n_out > 0 && !sess.slots[0].in_flight) {
+    size_t elen = ps5disp_frame_encode(sess.slots[0].buf, BENCH_XFER,
+                                       PS5DISP_FLAG_END_STREAM, seq++,
+                                       mono_ns(), NULL, 0);
+    if (elen > 0 &&
+        ps5_usb_submit_out(&sess, 0, NULL, (uint32_t)elen, 1000u) == 0) {
+      struct pollfd pfd = {.fd = sess.data_fd, .events = POLLIN, .revents = 0};
+      poll(&pfd, 1, 200);
+      int is_in = 0, idx = 0, st = 0;
+      uint32_t actual = 0;
+      const uint8_t *rx = NULL;
+      ps5_usb_complete(&sess, &is_in, &idx, &actual, &st, &rx);
+    }
+  }
+
+  ps5_usb_session_close(&sess);
+  return print_final(opt, elapsed, frames, bytes, xfer_errors, short_frames,
+                     complete_errors, detached, failed, rtt_ok, rtt_bad,
+                     &rtt_us);
 }
+#endif
 
 static void usage(const char *argv0) {
   fprintf(stderr,
-          "usage: %s [--seconds N] [--wait N] [--dev PATH] [--quiet]\n",
+          "usage: %s [--seconds N] [--wait N] [--rtt N] [--dev PATH]\n"
+          "          [--sim-usb SOCK] [--quiet]\n",
           argv0);
 }
 
@@ -593,14 +487,21 @@ int main(int argc, char **argv) {
   memset(&opt, 0, sizeof(opt));
   opt.seconds = 300.0;
   opt.wait_seconds = 20.0;
+  opt.rtt_probes = 200;
+
+  load_env_and_stdin_opts(&opt);
 
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
       opt.seconds = strtod(argv[++i], NULL);
     } else if (!strcmp(argv[i], "--wait") && i + 1 < argc) {
       opt.wait_seconds = strtod(argv[++i], NULL);
+    } else if (!strcmp(argv[i], "--rtt") && i + 1 < argc) {
+      opt.rtt_probes = (int)strtol(argv[++i], NULL, 10);
     } else if (!strcmp(argv[i], "--dev") && i + 1 < argc) {
       opt.dev_path = argv[++i];
+    } else if (!strcmp(argv[i], "--sim-usb") && i + 1 < argc) {
+      opt.sim_usb = argv[++i];
     } else if (!strcmp(argv[i], "--quiet")) {
       opt.quiet = 1;
     } else {
@@ -620,12 +521,19 @@ int main(int argc, char **argv) {
   sigaction(SIGINT, &sa, NULL);
   sigaction(SIGTERM, &sa, NULL);
 
-  struct found_dev found;
+#if defined(PS5DISP_HOST_SIM)
+  if (opt.sim_usb) return run_sim_bench(&opt);
+  fprintf(stderr, "ps5disp-bench-host: pass --sim-usb SOCK\n");
+  return 2;
+#else
+  struct ps5_usb_dev found;
   memset(&found, 0, sizeof(found));
-  if (discover(&found, &opt) != 0) {
+  if (ps5_usb_discover(&found, opt.dev_path, opt.wait_seconds,
+                       (volatile int *)&g_stop, opt.quiet) != 0) {
     fprintf(stderr,
             "ps5disp-bench: no USB device with interface FF:55:01 found\n");
     return 1;
   }
-  return run_bench(&found, &opt);
+  return run_ps5_bench(&found, &opt);
+#endif
 }

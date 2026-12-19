@@ -3,5 +3,16 @@ build/
 *.elf
 tablet/ps5disp_sink
 tablet/ps5disp_sink-aarch64
+tablet/tablet_usb_mux
+tablet/tablet_usb_mux-aarch64
+tablet/ui_bundle.h
+ps5/ps5disp_bench-host
+ps5/ps5_usb_mux-host
 tests/test_proto
+tests/test_ffs_descs
+tests/usb_wire_sim
+tests/linux_usb_bench
+tests/linux_usb_mux
 ps5_klog*.log
+.impeccable/review/
+.impeccable/mocks/

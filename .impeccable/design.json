@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-19T22:30:00+08:00",
+  "title": "Design System: ps5disp Operator Console",
+  "extensions": {
+    "colorMeta": {
+      "midnight-ground": {
+        "role": "neutral",
+        "displayName": "Midnight Ground",
+        "canonical": "#0d121d",
+        "tonalRamp": ["#070a11", "#0d121d", "#151d2e", "#222f4a", "#3a4b6e", "#6378a1", "#9bb0d6", "#e4ebf7"]
+      },
+      "slate-surface": {
+        "role": "neutral",
+        "displayName": "Slate Surface",
+        "canonical": "#141b2b",
+        "tonalRamp": ["#090c14", "#141b2b", "#1e2940", "#2c3b59", "#465a82", "#6c82ad", "#a4b6d9", "#e7edf7"]
+      },
+      "slate-control": {
+        "role": "neutral",
+        "displayName": "Slate Control",
+        "canonical": "#1b2438",
+        "tonalRamp": ["#0c101a", "#1b2438", "#273552", "#37496e", "#526894", "#788eba", "#adbede", "#e8eef7"]
+      },
+      "slate-hover": {
+        "role": "neutral",
+        "displayName": "Slate Hover",
+        "canonical": "#212c44",
+        "tonalRamp": ["#0e131e", "#212c44", "#2e3d5e", "#40527a", "#5c719e", "#8296c2", "#b3c3e3", "#eaeff8"]
+      },
+      "rule-hairline": {
+        "role": "neutral",
+        "displayName": "Rule Hairline",
+        "canonical": "#253149",
+        "tonalRamp": ["#0f141f", "#253149", "#344466", "#465b85", "#627aa8", "#889ec7", "#b7c7e6", "#ebf0f9"]
+      },
+      "rule-strong": {
+        "role": "neutral",
+        "displayName": "Rule Strong",
+        "canonical": "#334361",
+        "tonalRamp": ["#131a26", "#334361", "#41557a", "#566e9c", "#718ab8", "#94aad1", "#c0d0eb", "#edf1f9"]
+      },
+      "chalk-ink": {
+        "role": "neutral",
+        "displayName": "Chalk Ink",
+        "canonical": "#e8edf6",
+        "tonalRamp": ["#171b21", "#2b323d", "#475161", "#687488", "#8e9cb2", "#b4c1d4", "#d6dfed", "#f5f8fc"]
+      },
+      "cool-muted": {
+        "role": "neutral",
+        "displayName": "Cool Muted",
+        "canonical": "#9aa8c2",
+        "tonalRamp": ["#131821", "#263042", "#3e4c66", "#586a8c", "#788cb0", "#9aa8c2", "#c3cce0", "#ecf0f7"]
+      },
+      "cool-dim": {
+        "role": "neutral",
+        "displayName": "Cool Dim",
+        "canonical": "#7f8ea9",
+        "tonalRamp": ["#11151d", "#222b3b", "#37445c", "#4e6080", "#6a7fa3", "#7f8ea9", "#aebad0", "#e6eaf2"]
+      },
+      "signal-cobalt": {
+        "role": "primary",
+        "displayName": "Signal Cobalt",
+        "canonical": "#5590f5",
+        "tonalRamp": ["#0b1a36", "#163366", "#2350a1", "#3a72d9", "#5590f5", "#7fabf7", "#b0ccfc", "#e6f0ff"]
+      },
+      "signal-emerald": {
+        "role": "secondary",
+        "displayName": "Signal Emerald",
+        "canonical": "#34cc96",
+        "tonalRamp": ["#08261c", "#114d37", "#1a7554", "#24a174", "#34cc96", "#64dbb0", "#a1ebd0", "#e6faf3"]
+      },
+      "night-amber": {
+        "role": "secondary",
+        "displayName": "Night Amber",
+        "canonical": "#efb04b",
+        "tonalRamp": ["#291b06", "#52360c", "#855713", "#bf7d1b", "#efb04b", "#f4c578", "#f9deb0", "#fdf4e3"]
+      },
+      "fault-coral": {
+        "role": "tertiary",
+        "displayName": "Fault Coral",
+        "canonical": "#ee6565",
+        "tonalRamp": ["#2b0c0c", "#591818", "#8f2727", "#c43f3f", "#ee6565", "#f48c8c", "#f9bcbc", "#fde8e8"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Display", "purpose": "Top-bar product wordmark (ps5disp)." },
+      "heading": { "displayName": "Heading", "purpose": "Workspace panel titles." },
+      "body": { "displayName": "Body", "purpose": "Base copy and inline notices." },
+      "label": { "displayName": "Label", "purpose": "Table headers, filter labels, badges, and scale endpoints." },
+      "data-mono": { "displayName": "Data Mono", "purpose": "Tabular numeric metrics, ports, epochs, bytes, and timestamps only." }
+    },
+    "shadows": [],
+    "motion": [
+      { "name": "ease-control", "value": "cubic-bezier(0.22, 1, 0.36, 1)", "purpose": "150–220 ms state transitions on buttons and fill bars (disabled under prefers-reduced-motion)." }
+    ],
+    "breakpoints": [
+      { "name": "tablet", "value": "1020px" },
+      { "name": "mobile", "value": "760px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Triggers the primary live action (50-packet RTT probe burst).",
+      "html": "<button class=\"ds-btn-primary\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"22 12 18 12 15 21 9 3 6 12 2 12\"/></svg><span>Run RTT Probe</span></button>",
+      "css": ".ds-btn-primary { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 11px; border-radius:5px; border:1px solid #6b9ff7; background:#5590f5; color:#09111f; font:650 12.5px system-ui, sans-serif; cursor:pointer; transition:background-color 150ms cubic-bezier(0.22,1,0.36,1); } .ds-btn-primary:hover { background:#6da1fa; border-color:#82b0fb; } .ds-btn-primary:focus-visible { outline:2px solid #5590f5; outline-offset:2px; } .ds-btn-primary:active { background:#4b84e6; }"
+    },
+    {
+      "name": "Default Action Button",
+      "kind": "button",
+      "refersTo": "button-default",
+      "description": "Secondary actions like Launch Moonlight, Copy 127.0.0.1, and Export JSON.",
+      "html": "<button class=\"ds-btn-default\">Export JSON</button>",
+      "css": ".ds-btn-default { display:inline-flex; align-items:center; gap:6px; height:32px; padding:0 11px; border-radius:5px; border:1px solid #334361; background:#1b2438; color:#e8edf6; font:550 12.5px system-ui, sans-serif; cursor:pointer; transition:background-color 150ms cubic-bezier(0.22,1,0.36,1); } .ds-btn-default:hover { background:#212c44; border-color:#465a80; } .ds-btn-default:focus-visible { outline:2px solid #5590f5; outline-offset:2px; } .ds-btn-default:active { background:#273552; }"
+    },
+    {
+      "name": "Danger Confirm Button",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Confirms destructive session re-handshake inside the inline banner.",
+      "html": "<button class=\"ds-btn-danger\">Confirm Reset</button>",
+      "css": ".ds-btn-danger { display:inline-flex; align-items:center; height:32px; padding:0 11px; border-radius:5px; border:1px solid #f58282; background:#ee6565; color:#160707; font:650 12.5px system-ui, sans-serif; cursor:pointer; transition:background-color 150ms cubic-bezier(0.22,1,0.36,1); } .ds-btn-danger:hover { background:#f47c7c; border-color:#f89898; color:#160707; } .ds-btn-danger:focus-visible { outline:2px solid #ee6565; outline-offset:2px; }"
+    },
+    {
+      "name": "Connected Status Pill",
+      "kind": "chip",
+      "refersTo": "status-pill-connected",
+      "description": "Reports live link state in the top bar.",
+      "html": "<span class=\"ds-pill\"><span class=\"ds-dot\"></span>Connected</span>",
+      "css": ".ds-pill { display:inline-flex; align-items:center; gap:7px; padding:4px 10px; border-radius:4px; border:1px solid rgba(52,204,150,0.48); background:rgba(52,204,150,0.14); color:#82e8c3; font:600 12px system-ui, sans-serif; } .ds-dot { width:8px; height:8px; border-radius:50%; background:#34cc96; }"
+    },
+    {
+      "name": "Segmented Filter Group",
+      "kind": "nav",
+      "description": "Filters port rows (All / Active / TCP / UDP) and event log severity.",
+      "html": "<div class=\"ds-seg\"><button class=\"ds-seg-btn ds-active\">All (8)</button><button class=\"ds-seg-btn\">Active</button><button class=\"ds-seg-btn\">UDP</button></div>",
+      "css": ".ds-seg { display:inline-flex; border:1px solid #334361; border-radius:5px; overflow:hidden; background:#0d121d; } .ds-seg-btn { border:none; border-right:1px solid #253149; background:transparent; color:#9aa8c2; padding:4px 10px; font:550 12px system-ui, sans-serif; cursor:pointer; } .ds-seg-btn:last-child { border-right:none; } .ds-seg-btn:hover { background:#1b2438; color:#e8edf6; } .ds-seg-btn.ds-active { background:rgba(85,144,245,0.16); color:#a9c7ff; font-weight:650; }"
+    },
+    {
+      "name": "Bidirectional USB Cable Rail",
+      "kind": "custom",
+      "description": "Signature telemetry widget mapping RX/TX throughput bars between PS5 Host and Tablet Gadget.",
+      "html": "<div class=\"ds-rail\"><div class=\"ds-row\"><span class=\"ds-dir\">PS5 → Tablet</span><span class=\"ds-track\"><span class=\"ds-fill-rx\"></span></span><span class=\"ds-rate\">62.40 Mbps</span></div><div class=\"ds-row\"><span class=\"ds-dir\">Tablet → PS5</span><span class=\"ds-track\"><span class=\"ds-fill-tx\"></span></span><span class=\"ds-rate\">1.24 Mbps</span></div></div>",
+      "css": ".ds-rail { display:flex; flex-direction:column; gap:7px; padding:12px; border:1px solid #253149; border-radius:5px; background:#0d121d; color:#e8edf6; font:12px system-ui, sans-serif; } .ds-row { display:grid; grid-template-columns:92px 1fr 92px; gap:8px; align-items:center; } .ds-dir { color:#9aa8c2; } .ds-track { height:8px; border-radius:2px; background:#1b2438; border:1px solid #253149; overflow:hidden; display:block; } .ds-fill-rx { display:block; height:100%; width:42%; background:#5590f5; } .ds-fill-tx { display:block; height:100%; width:6%; background:#34cc96; } .ds-rate { text-align:right; font-family:ui-monospace, monospace; font-variant-numeric:tabular-nums; font-weight:600; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Calibrated Night-Room Monitor Wall",
+    "overview": "The `ps5disp` Operator Console is built for a dim living-room scene where the operator checks a single USB-C cable link between a PS5 and a rooted Android tablet with Wi-Fi completely OFF. Rather than adopting bright white dashboards or noisy terminal costumes, it grounds the screen in a low-glare deep navy-slate shell with restrained tonal layering, crisp one-pixel hairlines, and high-contrast semantic state accents drawn from broadcast monitoring and night-vision star charts.\n\nEvery surface decision prioritizes two-second operational clarity: can I play right now, is `sim-usb` simulation or live hardware running, how much of the 20 ms glass-to-glass budget does USB RTT p95 consume, and which of the 8 Sunshine/Moonlight ports are actively passing bytes? Visual ornament is excluded so live figures, onset event markers, and direct recovery controls stay immediately scannable across desktop, tablet landscape, and phone widths.",
+    "keyCharacteristics": [
+      "Low-glare midnight navy-slate ground (`#0d121d`) layered cleanly against cool slate panels (`#141b2b`) and interactive controls (`#1b2438`).",
+      "Strict semantic signal colors: cobalt for primary RX data/actions, emerald for healthy active links and TX input, night-vision amber for RTT latency and chart onset markers, and coral for errors or destructive resets.",
+      "Zero external dependencies: system sans for structure and UI controls, system monospace with `tabular-nums` reserved strictly for measurements, ports, epochs, and timestamps.",
+      "Crisp 1px ruling and square-edged technical precision (3px–6px radii) with no decorative glass blur, gradient text, or modal dialogs."
+    ],
+    "rules": [
+      { "name": "The Earned Signal Rule", "body": "Saturated cobalt, emerald, amber, and coral carry meaning — direction, lane, severity, or active state — never decorative chrome or static background washes.", "section": "colors" },
+      { "name": "The Sim-Honesty Rule", "body": "Host simulation (`sim-usb`) always renders in amber to stay unmistakably distinct from live physical USB hardware.", "section": "colors" },
+      { "name": "The Data-Only Mono Rule", "body": "Monospace is reserved for measurements, ports, identifiers, and timestamps — never used as a retro costume for headings or buttons.", "section": "typography" }
+    ],
+    "dos": [
+      "Do keep all text at 12px or larger and body/secondary ink contrast at ≥4.5:1 against its actual background surface (including :hover states).",
+      "Do wrap numeric readouts, ports, timestamps, bytes, and epochs in .mono (font-variant-numeric: tabular-nums) so live SSE updates never shift columns.",
+      "Do label host simulation runs with the amber sim-usb (Host Sim) tag and never present simulator throughput as physical USB hardware numbers.",
+      "Do use authored inline stroke SVGs matching 1.6–1.7px weight and stroke-linecap=\"round\".",
+      "Do honor prefers-reduced-motion: reduce by disabling CSS transitions on interactive controls and bars."
+    ],
+    "donts": [
+      "Don't add external CDN links, remote webfonts, or third-party JS/CSS dependencies — everything must bundle into tablet/ui_bundle.h and work offline.",
+      "Don't introduce kickers/eyebrows above headings, numbered section prefixes (01 / 02), gradient text, decorative glassmorphism, or one-sided colored border bars on rounded boxes.",
+      "Don't block operational recovery with modal dialogs; use inline confirmation strips directly beneath the action bar.",
+      "Don't render Unicode emojis as UI icons.",
+      "Don't add flush borders with zero inner inset around dense tables or nested card grids."
+    ]
+  }
+}

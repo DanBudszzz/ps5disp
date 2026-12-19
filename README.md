@@ -1,49 +1,125 @@
 # ps5disp — PS5 USB-C portable display bridge
 
-Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS5 monitor**: video, audio and controller input tunneled over the PS5's front USB-C port using a custom FunctionFS vendor interface on the tablet and a raw FreeBSD `ugen` bulk host on the PS5.
+Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS5 monitor**: video, audio, and controller input tunneled over the PS5's front USB-C port using a custom Linux FunctionFS + AIO vendor interface (`FF:55:01`) on the tablet and a raw FreeBSD `ugen` async bulk host on the PS5.
 
-> **Status: Rung 1 (transport build).** The Rung 1 sources and binaries cross-build cleanly and the host-side protocol and gadget-restore tests pass. The live hardware gates (5-minute USB soak, TV-less `Avcap2` check) have **not** been executed yet because no PS5 or tablet was attached to the build host.
+> **Status: Rung 1 hardened + Rung 2 bidirectional USB mux + offline operator console built, host-verified, and physically verified on Redmi Pad Pro USB-C.**
+> Every host unit test, byte-exact FunctionFS descriptor validator, 6-scenario guardian crash/signal test, Rung 1 loopback test, and Rung 2 end-to-end mux test passes under ASan/UBSan, and all PS5 ELFs (`prospero-clang`) and Android aarch64 binaries (NDK r27) cross-build with `-Wall -Wextra -Werror`. Physical Redmi Pad Pro (`2405CRPFDG`, `a600000.dwc3`) ↔ Linux `libusb-1.0` USB-C tests pass (`356.37 Mbps` 15 s bulk soak, `200/200` RTT `p50=195 µs`, Rung 2 mux TCP SHA-256 + `50/50` RTT `p50=354 µs`, guardian `SIGINT` restore).
+> **Physical PS5-side gates (5-minute PS5 `ugen` soak, TV-less `Avcap2` check `rc=0x81950009`, physical PS5 hot-unplug, 240 fps optical glass-to-glass latency) have NOT been executed yet** because no PS5 is attached to this build host.
+>
+> **Engineering handoff & full runbook:** See **[HANDOFF.md](HANDOFF.md)** for prerequisites, wire protocols, CLI flags, HTTP/SSE API reference, interactive `sim-usb` demo commands, physical tablet ↔ Linux USB-C test steps, PS5 go/no-go checklist, known real-hardware pitfalls, and emergency gadget recovery.
 
 ---
 
-## Why this design
-
-| Rejected path | Reason |
-|---|---|
-| DisplayPort Alt Mode | Tablet has no DP-in sink hardware |
-| UVC webcam gadget | PS5 is USB Host, not USB Gadget |
-| RNDIS / USB Ethernet tethering | Stock PS5 Orbis does not expose Android USB tethering as a system NIC |
-| Android kernel gadget driver | Use existing FunctionFS + configfs gadget instead |
-
-The design keeps the transport layer modular so the streaming stack can be swapped without touching USB framing:
-
-- **Path A (primary):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (TCP `47984, 47989, 48010`; UDP `47998-48000, 48002, 48010`). `ps5-usb-mux.elf` and `tablet-usb-mux` multiplex those flows over bulk IN/OUT; Moonlight on the tablet connects to `127.0.0.1`.
-- **Path B (fallback/upgrade):** `Avcap2` Annex-B HEVC + PCM → FunctionFS → native Android `MediaCodec` (`KEY_LOW_LATENCY=1`) + `SurfaceView` + `AudioTrack`, if profiling shows Sunshine/Moonlight is the barrier to <20 ms glass-to-glass.
+## Architecture
 
 ```
  PS5 (USB Host)                                      Tablet (USB Device / Gadget)
 ┌──────────────────────────┐                      ┌──────────────────────────────┐
-│ ps5-usb-mux.elf          │                      │ tablet-usb-mux               │
-│  ├─ ProsperoSunshine     │                      │  ├─ TCP/UDP fan-out          │
-│  │   127.0.0.1:479xx     │   ep1 Bulk OUT 64KB  │  │   127.0.0.1:479xx       │
-│  └─ ugen USB_FS_* async  │ ◄─────────────────── │  ├─ FunctionFS ffs.ps5disp   │
-│     /dev/usb/*.*.0       │                      │  │   /dev/usb-ffs/ps5disp   │
-│     FF:55:01 found       │   ep2 Bulk IN        │  └─ Moonlight (127.0.0.1)    │
-│                          │ ───────────────────► │     configfs g1 function1    │
+│ ps5_usb_mux.elf          │                      │ tablet_usb_mux               │
+│  ├─ ProsperoSunshine     │   ep1 Bulk OUT 64KB  │  ├─ TCP/UDP fan-out          │
+│  │   127.0.0.1:479xx     │ ◄─────────────────── │  │   127.0.0.1:479xx         │
+│  ├─ 4-lane priority TXQ  │   ZLP-safe batches   │  ├─ FunctionFS ffs.ps5disp   │
+│  └─ ugen USB_FS_* async  │   ep2 Bulk IN  64KB  │  │   Linux AIO + eventfd     │
+│     ep_out=0x01          │ ───────────────────► │  ├─ Offline UI (127.0.0.1:   │
+│     ep_in=0x82           │                      │  │   47900, embedded HTML/JS)  │
+│                          │                      │  └─ Moonlight (127.0.0.1)    │
 └──────────────────────────┘                      └──────────────────────────────┘
-          front USB-C, USB 2.0 High-Speed (~280-340 Mbps bulk ceiling)
+          front USB-C, USB 2.0 High-Speed (~280–340 Mbps bulk ceiling)
 ```
 
-**Rung 1 current path:** `ps5disp_bench.elf` (PS5) → bulk OUT → `ps5disp_sink` (tablet FunctionFS), proving the raw wire before any streaming stack is involved.
+- **Path A (primary, implemented in Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF.
+- **Path B (future upgrade only if needed):** `Avcap2` Annex-B HEVC + PCM → FunctionFS → native Android `MediaCodec` (`KEY_LOW_LATENCY=1`), only if physical profiling shows Sunshine/Moonlight is the barrier to <20 ms glass-to-glass.
 
 ---
 
-## Confirmed / verified environment
+## What was fixed & built
 
-- **Console:** jailbroken PS5 firmware **11.60**; ELF loader on TCP `9021`, `klog` on TCP `3232`.
-- **Verification host:** Linux, `ps5-payload-dev/sdk` at `~/.cache/ps5audiobridge/ps5-payload-sdk` (prospero clang/lld, FreeBSD `dev/usb/usb_ioctl.h`), Android NDK r27 at `~/Android/Sdk/ndk/27.2.12479018`.
-- **Tablet:** rooted Redmi Pad Pro, Termux + `su`, Moonlight installed; control over Wi-Fi ADB or Termux SSH while the USB-C port is plugged into the PS5.
-- **Tablet gadget state:** `/config/usb_gadget/g1`, real UDC `a600000.dwc3` (`vendor.usb.controller`), active HAL `vendor.usbgadget-hal-1-2` (`vendor.usb.use_gadget_hal=1`), link `high-speed` (USB 2.0). **Ignore `sys.usb.controller=dummy_udc.0`.**
+### Rung 1 hardware-blocker fixes
+1. **FunctionFS async I/O (`tablet/ffs_aio.h/.c`):** Replaced broken `poll()` directly on `ep1` (Linux `f_fs.c` has no `.poll` for data endpoints) with direct Linux AIO syscalls (`__NR_io_setup`, `__NR_io_submit`, `__NR_io_getevents`, `__NR_io_cancel`, `__NR_io_destroy`) + `IOCB_FLAG_RESFD` + `eventfd`. Zero `libaio` dependency.
+2. **Guardian signal deadlock (`tablet/ffs_gadget.c`):** The parent guardian now catches `SIGINT/SIGTERM/SIGHUP` (without `SA_RESTART`), forwards them to the worker, escalates to `SIGKILL` after 3 s if needed, holds a single-instance `flock`, and always restores gadget state (`30 ms` verified shutdown on SIGINT).
+3. **Configfs & UDC hardening (`tablet/ffs_gadget.c`):** Dynamically allocates the lowest free `function0..function15` slot (never collides with `mtp.gs0` or `ffs.adb`), removes only symlinks targeting `ffs.ps5disp`, ignores `dummy_udc*` in favor of `<root>/UDC` → `vendor.usb.controller` → `/sys/class/udc`, retries `rmdir` on `EBUSY`, holds a best-effort `/sys/power/wake_lock`, and uses explicit little-endian FunctionFS V2 descriptors (`bMaxBurst=15` for SS).
+4. **PS5 endpoint direction bit & Orbis fallback (`ps5/ps5_usb.h/.c`):** Preserves full `bEndpointAddress` (`0x82` with bit 7 `0x80`) when calling `USB_FS_OPEN`, detaches/claims interface and disables USB autosuspend (`USB_POWER_MODE_ON`, warning non-fatally if unsupported), tracks opened slots separately during cleanup, and adds automatic single-slot fallback if multi-slot open returns `EBUSY`/`EINVAL`.
+5. **Fast IEEE 802.3 CRC-32 (`common/ps5disp_crc32.c`):** Replaced nibble-by-nibble CRC with slice-by-8 (`~582–616 MB/s` measured under ASan/UBSan on host) plus runtime-dispatched ARMv8 hardware CRC-32 (`__crc32d`/`__crc32w`/`__crc32h`/`__crc32b`, IEEE polynomial — not Castagnoli).
+6. **Active-window throughput & bidirectional RTT probes (`ps5/ps5disp_bench.c`, `tablet/ps5disp_sink.c`, `scripts/soak_rung1.sh`):** Measures `active_mbps` strictly over `[first_frame_ns, last_frame_ns]`, adds `PS5DISP_FLAG_ECHO_REQ`/`ECHO_REP` RTT probes (1056-byte non-512-multiple frames), `PS5DISP_FLAG_END_STREAM`, per-slot PRNG seeds, and stdin option passing via `prospero-deploy -i`.
+
+### Rung 2 bidirectional USB multiplexer (`common/ps5disp_mux.*`, `ps5/ps5_usb_mux.c`, `tablet/tablet_usb_mux.c`)
+- **Wire framing:** 16-byte LE batch header (`magic="PS5M"`, `version=1`, `flags`, `body_len`, `batch_seq`) + packed 16-byte LE records (`op`, `priority`, `port`, `flow_id`, `payload_len`, `aux`).
+- **ZLP-avoidance invariant:** Any TX batch with `0 < total < 65536 && (total % 512) == 0` automatically appends a 16-byte `MUX_OP_NOP` record and sets `PS5DISP_MUX_BFLAG_ZLP_PAD`, eliminating High-Speed zero-length packet stalls.
+- **4-lane priority scheduler:**
+  - Lane 0 (`CTRL`): `HELLO`, `PING`, `PONG`, `STATS`, TCP control (`OPEN`, `OPEN_OK`, `FIN`, `RST`, `WINDOW`)
+  - Lane 1 (`RT`): UDP `47999` (ENet input), `48000` (Opus audio), `48002` (aux audio), `48010` (UDP ctrl)
+  - Lane 2 (`VIDEO`): UDP `47998` (HEVC video, bounded 200 KiB / 128-packet drop-oldest ring to prevent bufferbloat)
+  - Lane 3 (`TCP`): TCP bulk payload (`47984, 47989, 48010`) with per-flow 256 KiB credit window
+- **Fairness & auto-recovery:** Event loop caps TX packing to 2 batches per tick so newly arrived input/audio packets preempt video immediately. Peer disconnect or 3 s silence tears down stale proxy sockets and reconnects automatically in `<2 s`.
+
+### Offline Operator Console (`ui/`, `scripts/embed_ui.py`, `tablet/http_ui.*`)
+- Zero-dependency HTML/CSS/JS dashboard embedded directly into `tablet_usb_mux` (`tablet/ui_bundle.h`, 47 KB raw) and served on `http://127.0.0.1:47900` (optional `--ui-dir` dev override).
+- Works 100% offline with tablet Wi-Fi OFF; live SSE (`/api/stream`, 500 ms push) with polling fallback (`/api/status`).
+- Shows bidirectional signal-path rates, 20 ms glass-to-glass budget bar (USB RTT p95 vs target), 60-second onset-marked Canvas chart, filterable/sortable 8-port matrix, severity-filterable event log, 50-packet on-demand RTT probe (`POST /api/probe`), counter reset, inline-confirmed session re-handshake, `127.0.0.1` copy + `moonlight://` launch, and diagnostic JSON export (`GET /api/diagnostics`).
+- Explicitly tags `sim-usb` runs so host simulation is never mistaken for physical hardware metrics.
+
+---
+
+## Verified host-side results (ASan/UBSan + wire simulator)
+
+Run on Linux x86-64 host via `bash scripts/build_all.sh` (all C code built with `-Wall -Wextra -Werror`, zero warnings):
+
+| Judge | Measured result | Status |
+|---|---|---|
+| `tests/test_proto` (ASan/UBSan) | CRC-32 `582.4 MB/s`, vector `0xCBF43926`, ZLP sweep `0..65536` passed, 4-lane priority & video drop-oldest cap passed, composite USB descriptor parser (`FF:55:01`, `0x82` preserved) passed | **PASS** |
+| `tests/test_ffs_descs` (ASan/UBSan) | Byte-exact FunctionFS V2 validation (`105B` descriptors, `27B` strings, FS/HS/SS `64/512/1024`, SS `bMaxBurst=15`) | **PASS** |
+| `tests/test_gadget_restore.sh` | All 6 scenarios passed: stale cleanup, foreign `function1` (`mtp.gs0`) preserved, `dummy_udc.0` skipped, guardian `SIGINT` restore in `30 ms`, worker `SIGKILL` restore, `flock` contention rejected | **PASS** |
+| `tests/test_rung1_loopback.sh` | Bench `11,826.12 Mbps` / Sink `11,824.56 Mbps` (`45,114` frames, `2.96 GB`, `0` dropped, `0` bad CRC), RTT `100/100` ok (`p50=30 µs`, `p95=38 µs`, `p99=42 µs`) | **PASS (host sim)** |
+| `tests/test_rung2_mux.sh` (ASan/UBSan, `--check-zlp`) | TCP SHA-256 + half-close `FIN` across `47984/47989/48010`; `1,189.9 Mbps` UDP video saturation (`106,240` pkts) with concurrent input RTT `p50=169 µs`, **`p99=531 µs`** (fixed from `43,805 µs` after 2-batch fairness cap + realistic 8-slot wire depth); HTTP API & `50/50` probe burst passed; hot-unplug recovered in **`52 ms`**; `zlp_violations=0`, `oversize=0` | **PASS (host sim)** |
+| Cross-builds | `ps5/ps5disp_bench.elf` (190K), `ps5/ps5_usb_mux.elf` (190K), `tablet/ps5disp_sink-aarch64` (46K), `tablet/tablet_usb_mux-aarch64` (114K) | **PASS** |
+| `impeccable detect --json` | `[]` (0 anti-pattern / contrast / typography findings) | **PASS** |
+
+### Verified physical Redmi Pad Pro USB-C results (tablet ↔ Linux x86-64 `libusb-1.0`)
+
+Hardware: Redmi Pad Pro (`2405CRPFDG`, Android `16`, kernel `5.10.246`, KernelSU root, SELinux `Enforcing`, `a600000.dwc3`, composite alongside `ffs.adb`: `iface=0` ADB, `iface=1` `FF:55:01` `"PS5 Disp"` with DWC3-remapped `ep_out=0x02`, `ep_in=0x82`, `wMaxPacketSize=512`).
+
+| Physical Gate | Measured result | Status |
+|---|---|---|
+| Rung 1 USB-C bulk soak ([linux_usb_bench.c](tests/linux_usb_bench.c) → `ps5disp_sink`) | Host `356.34 Mbps` / Tablet **`356.37 Mbps`** (`min 351.78`, `max 357.50`), `15.003 s`, `10,198` frames (`668,336,128` B), `dropped=0`, `bad_crc=0`, `short=0`, `read_errors=0` | **PASS (real USB-C)** |
+| Rung 1 RTT echoes (`1056B` non-512-multiple frames) | **`200/200` ok**, `p50=195 µs`, `p95=461 µs`, `p99=748 µs`, `max=1197 µs` | **PASS (real USB-C)** |
+| Rung 2 mux TCP SHA-256 + console ([test_phys_mux.py](tests/test_phys_mux.py), [linux_usb_mux.c](tests/linux_usb_mux.c)) | `47984/47989/48010` SHA-256 verified (`1.31 MiB / 1.33 MiB`), `50/50` probe burst (`p50=354 µs`, `p95=595 µs`, `p99=1198 µs`), `frame_errors=0`, `usb_errors=0`, `wakelock=true`, `sim_mode=false` | **PASS (real USB-C)** |
+| Real-hardware configfs bugs found & fixed | (1) `configfs` `symlink()` requires absolute target `<root>/functions/ffs.ps5disp`; (2) `adbd` reopen race on `USB_STATE=DISCONNECTED` fixed via `350 ms` settle in prepare/restore + `ffs_gadget_rebind_if_empty()`; (3) gated periodic `PING`s on `peer_epoch != 0` so pre-connect queued pings don't skew RTT | **FIXED & VERIFIED** |
+| Guardian physical `SIGINT` restore | Forwarded `SIGINT` to worker, removed `function1`, unmounted FunctionFS, removed `ffs.ps5disp`, rebound `a600000.dwc3`, restarted `vendor.usbgadget-hal-1-2` | **PASS (real USB-C)** |
+
+### Pending physical PS5 hardware gates (no PS5 attached yet)
+
+| Gate | Target | Status |
+|---|---|---|
+| Sustained PS5 `ugen` → tablet bulk throughput | >150 Mbps over 5 min | pending PS5 |
+| `Avcap2` TV-less cold boot check (`rc=0x81950009`) | determine if HDMI dummy plug is needed | pending PS5 |
+| Physical PS5 hot-unplug recovery | <2 s automatic recovery | pending PS5 |
+| 240 fps optical glass-to-glass latency | honest median / p95 ms (<20 ms goal) | pending PS5 |
+
+---
+
+## Build & hardware procedure
+
+```sh
+export PS5_PAYLOAD_SDK="$HOME/.cache/ps5audiobridge/ps5-payload-sdk"
+
+# Build everything and run all offline ASan/UBSan judges + cross-builds
+bash scripts/build_all.sh
+
+# Rung 1 hardware soak (requires Wi-Fi ADB + PS5 elf loader on port 9021)
+export PS5_HOST=<PS5_IP>
+export ADB_SERIAL=<tablet_serial>
+SECONDS_TO_RUN=300 RTT_PROBES=200 bash scripts/soak_rung1.sh
+
+# Rung 1 TV-less / Avcap2 klog check
+bash scripts/klog_capture.sh ps5_klog.log
+
+# Rung 2 deployment (pushes tablet_usb_mux + launcher, deploys ps5_usb_mux.elf)
+bash scripts/deploy_mux.sh
+# On tablet (Termux or adb shell):
+sh /data/local/tmp/ps5disp_launch.sh
+# Operator Console: http://127.0.0.1:47900
+# Moonlight Host:   127.0.0.1 (with Wi-Fi OFF)
+```
 
 ---
 
@@ -52,162 +128,50 @@ The design keeps the transport layer modular so the streaming stack can be swapp
 ```
 ps5disp/
 ├── common/
-│   └── ps5disp_proto.h        # shared wire header, CRC32, frame validation, sequence tracker
+│   ├── ps5disp_proto.h         # shared LE wire header, flags, frame encode/check, seq tracker
+│   ├── ps5disp_crc32.c         # fast slice-by-8 + runtime-dispatched ARMv8 IEEE CRC-32
+│   ├── ps5disp_mux.h/.c        # Rung 2 mux framing, ZLP avoidance, 4-lane TXQ, RTT tracker
+│   └── ps5disp_sim_wire.h/.c   # AF_UNIX length-prefixed framing for --sim-usb host testing
 ├── ps5/
-│   ├── Makefile               # prospero.mk cross-build + deploy target
-│   └── ps5disp_bench.c        # Rung 1 PS5 host: discovery + 4x64KB async bulk OUT bench
+│   ├── Makefile                # prospero.mk ELFs + host sim binaries
+│   ├── ps5_usb.h/.c            # discovery, config parser, full ep_addr, single-slot fallback
+│   ├── ps5disp_bench.c         # Rung 1 bulk OUT bench + RTT echo probes + EOS
+│   └── ps5_usb_mux.c           # Rung 2 PS5-side TCP/UDP multiplexer proxy
 ├── tablet/
-│   ├── Makefile               # host + Android aarch64 builds
-│   ├── ffs_gadget.h/.c        # configfs/FunctionFS setup, descriptors, guardian restore helpers
-│   └── ps5disp_sink.c         # Rung 1 tablet daemon: FFS sink, integrity stats, crash-safe guardian
+│   ├── Makefile                # ui_bundle.h + host + Android NDK r27 aarch64 builds
+│   ├── ffs_gadget.h/.c         # configfs, dynamic slot, dummy_udc filter, lock, wakelock, guardian
+│   ├── ffs_aio.h/.c            # direct Linux AIO + eventfd wrapper for FunctionFS ep1/ep2
+│   ├── http_ui.h/.c            # embedded non-blocking HTTP/1.1 + SSE operator telemetry server
+│   ├── ps5disp_sink.c          # Rung 1 FunctionFS AIO sink + echo responder
+│   └── tablet_usb_mux.c        # Rung 2 tablet-side mux + embedded operator console
+├── ui/
+│   ├── index.html              # zero-dependency offline operator console markup
+│   ├── styles.css              # calibrated night-room palette & responsive Operate layout
+│   └── app.js                  # SSE client, Canvas 60s onset chart, filters, probe controls
 ├── scripts/
-│   ├── build_rung1.sh         # build + host tests (PS5 ELF, tablet host + aarch64)
-│   ├── deploy_ps5.sh          # send ELF with prospero-deploy
-│   ├── deploy_tablet.sh       # push aarch64 daemon to /data/local/tmp via adb
-│   ├── soak_rung1.sh          # orchestrated 5-minute PS5→tablet soak gate
-│   └── klog_capture.sh        # capture PS5:3232 klog for Avcap2/81950009 TV-less check
+│   ├── embed_ui.py             # inlines ui/* into tablet/ui_bundle.h
+│   ├── build_all.sh            # full offline build + ASan/UBSan judges + cross-builds
+│   ├── build_rung1.sh          # Rung 1 build + host tests
+│   ├── deploy_ps5.sh           # send ELF via prospero-deploy
+│   ├── deploy_tablet.sh        # push Rung 1 sink to tablet
+│   ├── deploy_mux.sh           # deploy Rung 2 mux to tablet + PS5
+│   ├── tablet_launch.sh        # one-tap Termux/su offline launcher
+│   ├── soak_rung1.sh           # 5-min Rung 1 soak + RTT + guardian restore check
+│   └── klog_capture.sh         # capture PS5:3232 klog for Avcap2/81950009
 ├── tests/
-│   ├── test_proto.c           # CRC32 vector, header round-trip, bad-frame rejection, seq gaps
-│   ├── test_gadget_restore.sh # fake configfs test of stale cleanup + guardian restore
-│   └── Makefile
+│   ├── Makefile                # ASan/UBSan default build
+│   ├── usb_wire_sim.c          # bidirectional USB wire sim with --check-zlp & disconnect injection
+│   ├── test_proto.c            # CRC-32, framing, ZLP sweep, priority TXQ, USB descriptor parser
+│   ├── test_ffs_descs.c        # byte-level FunctionFS V2 descriptor validator
+│   ├── test_gadget_restore.sh  # 6-scenario guardian/configfs/flock/dummy_udc test
+│   ├── test_rung1_loopback.sh  # Rung 1 wire-sim loopback + 100 RTT echoes
+│   ├── test_mux_e2e.py         # Rung 2 e2e verifier (TCP SHA, UDP sat vs RT, hot-unplug, HTTP)
+│   ├── test_rung2_mux.sh       # Rung 2 e2e runner
+│   ├── linux_usb_bench.c       # Linux libusb-1.0 physical Rung 1 host peer
+│   ├── linux_usb_mux.c         # Linux libusb-1.0 physical Rung 2 mux host peer
+│   └── test_phys_mux.py        # physical USB-C Rung 2 TCP SHA-256 + console probe verifier
+├── DESIGN.md                   # Impeccable UI design system tokens & layout spec
+├── HANDOFF.md                  # complete engineering handoff & hardware runbook
+├── PRODUCT.md
 └── README.md
 ```
-
----
-
-## Wire protocol (`common/ps5disp_proto.h`)
-
-Every bulk transfer carries exactly one frame, encoded explicitly in little-endian bytes:
-
-| Offset | Size | Field | Notes |
-|---:|---:|---|---|
-| 0 | 4 | `magic` | `0x50533544` (`"PS5D"`) |
-| 4 | 2 | `version` | `1` |
-| 6 | 2 | `flags` | reserved (`0`) |
-| 8 | 8 | `seq` | monotonic 64-bit sequence |
-| 16 | 4 | `payload_len` | `65504` for the Rung 1 64 KB transfer |
-| 20 | 4 | `crc32` | CRC-32/IEEE over payload |
-| 24 | 8 | `timestamp_ns` | sender monotonic timestamp |
-
-- Frame size is fixed at `PS5DISP_XFER_SIZE = 65536` (32-byte header + 65,504-byte payload), matching the tablet's FunctionFS read request so transfers complete without a ZLP.
-- CRC uses a compact 16-entry nibble table (thread-safe, no init required).
-- `ps5disp_seq_update()` tracks received frames, gaps (`dropped`), and duplicates/reordering.
-
----
-
-## USB interface
-
-FunctionFS V2 descriptors written by the tablet daemon (`ffs_gadget.c`):
-
-- Interface class `0xFF`, subclass `0x55`, protocol `0x01`, two bulk endpoints, `iInterface = 1` (`"PS5 Disp"`).
-- Bulk **OUT ep1** (`0x01`) — PS5 → tablet, FS 64 / HS 512 / SS 1024 bytes max packet.
-- Bulk **IN ep2** (`0x82`) — tablet → PS5, FS 64 / HS 512 / SS 1024 bytes max packet.
-- Supplied in FS, HS and SS descriptor sets (`fs_count=3`, `hs_count=3`, `ss_count=5`).
-- Kernel rewrites endpoint addresses if the UDC maps them differently; the PS5 bench parses the actual endpoint addresses from `USB_GET_FULL_DESC` instead of assuming them.
-
-### PS5 host discovery & IO
-
-1. Scan `/dev/usb/*.*.0` (as verified on the target), plus `/dev/ugen*.*` and `/dev/usbctl` (`USB_READ_DIR`) fallbacks.
-2. Open control handle and issue `USB_GET_FULL_DESC` for each configuration; parse raw descriptors for interface `FF:55:01` with one bulk OUT and one bulk IN endpoint.
-3. Open a second handle, read/set configuration (`USB_GET_CONFIG` / `USB_SET_CONFIG`), then call:
-   - `USB_FS_INIT` with 4 endpoint slots,
-   - `USB_FS_OPEN` per slot (`ep_no = bulk OUT endpoint number`, `max_bufsize = 65536`, `max_frames = 1`),
-   - `USB_FS_START` on all 4 slots (pipelined),
-   - `poll()` + drain `USB_FS_COMPLETE` until `EBUSY`, refilling and resubmitting immediately.
-4. Report per-second throughput and a final `SUMMARY` / `GATE role=bench` line.
-
-### Tablet gadget lifecycle & crash safety
-
-`ps5disp_sink` forks a **guardian** before touching the gadget. The guardian ignores `SIGINT/SIGTERM/SIGHUP`, waits on a pipe for the worker's modification marker, and after the worker exits for **any** reason (clean exit, error, crash, signal) it:
-
-1. writes an empty binding to `/config/usb_gadget/g1/UDC`,
-2. removes `configs/<cfg>/function1` only if it points at `ffs.ps5disp` (never touches `function0 -> ffs.adb`),
-3. unmounts `/dev/usb-ffs/ps5disp`,
-4. removes `functions/ffs.ps5disp`,
-5. rebinds the saved original UDC (`a600000.dwc3` fallback),
-6. restarts `vendor.usbgadget-hal-1-2` via `setprop ctl.start`.
-
-The worker also uses a self-pipe for signal-safe shutdown, and the tablet daemon stops `vendor.usbgadget-hal-1-2` and waits for `init.svc.* = stopped` before modifying `g1`.
-
----
-
-## Build
-
-```sh
-cd ps5disp
-export PS5_PAYLOAD_SDK="$HOME/.cache/ps5audiobridge/ps5-payload-sdk"
-bash scripts/build_rung1.sh
-```
-
-Artifacts:
-
-| Artifact | Description |
-|---|---|
-| `ps5/ps5disp_bench.elf` | PS5 ELF payload (`ps5disp-bench`) |
-| `tablet/ps5disp_sink-aarch64` | Android aarch64 root daemon (stripped) |
-| `tablet/ps5disp_sink` | host build for local tests |
-
-Host tests run as part of `build_rung1.sh`:
-
-- `tests/test_proto.c` — CRC-32 check vector, header encoding, bad magic/version/length/CRC rejection, sequence gap accounting.
-- `tests/test_gadget_restore.sh` — fake configfs tree to verify stale-link cleanup, preservation of `function0`, UDC restoration, and HAL stop/start ordering without real gadget hardware.
-
----
-
-## Rung 1 hardware procedure
-
-```sh
-export PS5_PAYLOAD_SDK="$HOME/.cache/ps5audiobridge/ps5-payload-sdk"
-export PS5_HOST=<PS5_IP>
-export ADB_SERIAL=<tablet_serial_from_adb_devices>
-
-# 1. Build + host tests
-bash scripts/build_rung1.sh
-
-# 2. Push the tablet daemon
-bash scripts/deploy_tablet.sh
-
-# 3. Start the sink on the tablet as root (keeps running until signalled)
-adb -s "$ADB_SERIAL" shell \
-  "su -c 'nohup /data/local/tmp/ps5disp_sink > /data/local/tmp/ps5disp_sink.log 2>&1 < /dev/null &'"
-
-# 4. Run the 5-minute soak (starts sink, runs bench, stops sink, evaluates gates)
-bash scripts/soak_rung1.sh
-
-# 5. TV-less / Avcap2 check: capture klog while unplugging HDMI / cold-booting without HDMI
-bash scripts/klog_capture.sh ps5_klog.log
-```
-
-### Rung 1 pass criteria (not yet measured)
-
-| Gate | Target | Current status |
-|---|---|---|
-| Sustained PS5 → tablet bulk throughput | >150 Mbps over 5 min | pending hardware |
-| Dropped sequence numbers | 0 | pending hardware |
-| Bad magic / bad CRC / short frames | 0 | pending hardware |
-| USB transfer stalls / read errors | 0 | pending hardware |
-| `ProsperoSunshine` headless check | klog shows whether `Avcap2` sink-loss `rc=0x81950009` requires HDMI dummy plug on TV-less cold boot | pending hardware |
-
----
-
-## Roadmap
-
-### Rung 2 — bidirectional USB multiplexer (`ps5-usb-mux.elf` + `tablet-usb-mux`)
-- Framed multiplexer over `ep1` (OUT) / `ep2` (IN) carrying TCP streams (RTSP/HTTPS/control) and UDP datagrams (HEVC video, Opus audio, ENet input over USB, no HoL blocking for video).
-- Double-buffered/pipelined async transfers on both ends; disable USB autosuspend while active.
-- `ProsperoSunshine` on `127.0.0.1` + Moonlight on tablet `127.0.0.1`, tablet Wi-Fi completely OFF.
-- Hot-unplug/replug detection and <2 s automatic recovery without rebooting the console.
-
-### Rung 3 — daily-driver polish & <20 ms profiling
-- PS5 autoload config + one-tap Termux/Magisk launcher on the tablet (gadget start, mux bridge, launch Moonlight).
-- Stage-by-stage latency profile: USB transfer, socket mux, Moonlight decode stats, `dumpsys SurfaceFlinger --latency`.
-- 240 fps optical glass-to-glass measurement (DualSense input or stopwatch on PS5 vs tablet display), reporting honest median/p95 ms.
-- Pivot to Path B only if profiling proves Sunshine/Moonlight is the barrier.
-
----
-
-## Known limitations in this build
-
-- No live PS5/tablet was attached during generation, so `SUMMARY`/`GATE` outputs have not been produced for Rung 1.
-- `ps5-usb-mux`, tablet-side port forwarding, and the native decoder path are not implemented yet.
-- `ProsperoSunshine` itself is an external component; the PS5/tablet integration for Rung 2 is not in this repository yet.

@@ -9,18 +9,22 @@ if [ ! -f "$PS5_PAYLOAD_SDK/toolchain/prospero.mk" ]; then
   exit 1
 fi
 
-echo "== host protocol tests =="
+echo "== host protocol, mux, scheduler & FunctionFS descriptor tests (ASan/UBSan) =="
 make -C "$ROOT/tests"
-echo "== gadget guardian host test =="
-bash "$ROOT/tests/test_gadget_restore.sh"
 echo "== tablet daemon (host) =="
-make -C "$ROOT/tablet"
+make -C "$ROOT/tablet" ps5disp_sink
+echo "== PS5 bench (host sim) =="
+make -C "$ROOT/ps5" host ASAN=1
+echo "== gadget guardian/restore 6-scenario host test =="
+bash "$ROOT/tests/test_gadget_restore.sh"
+echo "== Rung 1 host wire-sim loopback test =="
+bash "$ROOT/tests/test_rung1_loopback.sh"
 echo "== tablet daemon (Android aarch64) =="
-make -C "$ROOT/tablet" android
+make -C "$ROOT/tablet" ps5disp_sink-aarch64
 echo "== PS5 payload =="
-make -C "$ROOT/ps5"
+make -C "$ROOT/ps5" ps5disp_bench.elf
 
-echo "== artifacts =="
+echo "== Rung 1 artifacts =="
 ls -l "$ROOT/ps5/ps5disp_bench.elf" \
       "$ROOT/tablet/ps5disp_sink" \
       "$ROOT/tablet/ps5disp_sink-aarch64"

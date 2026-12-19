@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ps5disp — USB Display Bridge Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar" role="banner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="14" rx="2"/>
+            <path d="M8 21h8"/>
+            <path d="M12 18v3"/>
+            <path d="M7 11h10"/>
+            <path d="M14 8l3 3-3 3"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1 class="brand-name">ps5disp</h1>
+          <span class="brand-meta mono" id="hw-meta">FF:55:01 · awaiting gadget</span>
+        </div>
+      </div>
+
+      <div class="status-cluster" role="status" aria-live="polite">
+        <span class="state-pill" id="link-pill" data-state="waiting">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="link-label">Waiting</span>
+        </span>
+        <span class="mode-tag" id="mode-tag">Live USB</span>
+        <span class="top-stat">
+          <span class="top-stat-label">Epoch</span>
+          <span class="mono" id="top-epoch">0</span>
+        </span>
+        <span class="top-stat">
+          <span class="top-stat-label">Uptime</span>
+          <span class="mono" id="top-uptime">0s</span>
+        </span>
+        <span class="top-stat">
+          <span class="top-stat-label">Stream</span>
+          <span class="mono" id="sse-state">connecting</span>
+        </span>
+      </div>
+
+      <div class="action-bar" role="toolbar" aria-label="Bridge actions">
+        <button type="button" class="btn btn-primary" id="btn-probe">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+          </svg>
+          <span>Run RTT Probe</span>
+        </button>
+        <a class="btn" id="btn-moonlight" href="moonlight://127.0.0.1">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          <span>Launch Moonlight</span>
+        </a>
+        <button type="button" class="btn" id="btn-copy-host" title="Copy Moonlight host address">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span id="copy-label">Copy 127.0.0.1</span>
+        </button>
+        <button type="button" class="btn" id="btn-export">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>Export JSON</span>
+        </button>
+        <button type="button" class="btn btn-quiet" id="btn-reset">Reset Counters</button>
+        <button type="button" class="btn btn-danger-outline" id="btn-reconnect">Re-Handshake</button>
+      </div>
+    </header>
+
+    <div class="inline-notice" id="reconnect-confirm" hidden role="region" aria-label="Confirm session re-handshake">
+      <div class="notice-body">
+        <strong>Reset active USB session?</strong>
+        <span>Closes all open TCP/UDP proxy flows and forces a fresh HELLO handshake with the PS5 host.</span>
+      </div>
+      <div class="notice-actions">
+        <button type="button" class="btn btn-danger" id="btn-reconnect-yes">Confirm Reset</button>
+        <button type="button" class="btn btn-quiet" id="btn-reconnect-no">Cancel</button>
+      </div>
+    </div>
+
+    <div class="inline-notice notice-warn" id="fault-banner" hidden role="alert">
+      <div class="notice-body">
+        <strong id="fault-title">USB link waiting for host</strong>
+        <span id="fault-detail">Connect the front USB-C cable from the PS5 and start ps5_usb_mux.elf on port 9021.</span>
+      </div>
+    </div>
+
+    <div class="inline-notice notice-info" id="toast" hidden role="status" aria-live="polite">
+      <span id="toast-text"></span>
+    </div>
+
+    <main class="workspace">
+      <section class="panel flow-panel" aria-labelledby="flow-heading">
+        <div class="panel-head">
+          <h2 id="flow-heading">Signal Path and 20 ms Budget</h2>
+          <div class="panel-head-meta mono" id="speed-summary">USB speed: unknown</div>
+        </div>
+
+        <div class="cable-rail" aria-label="Bidirectional USB bridge flow">
+          <div class="node">
+            <div class="node-title">PS5 Host</div>
+            <div class="node-sub mono" id="ps5-host-info">127.0.0.1 · Sunshine</div>
+            <div class="node-flows mono" id="ps5-flows">0 TCP · 0 UDP</div>
+          </div>
+
+          <div class="pipes">
+            <div class="pipe-row">
+              <span class="pipe-dir">PS5 → Tablet</span>
+              <span class="pipe-track" aria-hidden="true">
+                <span class="pipe-fill pipe-rx" id="pipe-rx-fill"></span>
+              </span>
+              <span class="pipe-rate mono" id="rate-rx">0.00 Mbps</span>
+            </div>
+            <div class="pipe-ep mono">ep1 OUT · ep2 IN · 64 KB ZLP-safe</div>
+            <div class="pipe-row">
+              <span class="pipe-dir">Tablet → PS5</span>
+              <span class="pipe-track" aria-hidden="true">
+                <span class="pipe-fill pipe-tx" id="pipe-tx-fill"></span>
+              </span>
+              <span class="pipe-rate mono" id="rate-tx">0.00 Mbps</span>
+            </div>
+          </div>
+
+          <div class="node node-right">
+            <div class="node-title">Tablet Gadget</div>
+            <div class="node-sub mono" id="tablet-udc-info">UDC pending</div>
+            <div class="node-flows mono" id="tablet-gadget-meta">slot pending · wakelock off</div>
+          </div>
+        </div>
+
+        <div class="budget-block">
+          <div class="budget-head">
+            <span class="budget-title">USB RTT vs 20.0 ms glass-to-glass budget</span>
+            <span class="mono budget-readout" id="budget-readout">p50 — · p95 — · p99 — · max —</span>
+          </div>
+          <div class="budget-bar" role="img" aria-label="Latency budget bar">
+            <span class="budget-usb" id="budget-usb-fill"></span>
+          </div>
+          <div class="budget-scale mono">
+            <span>0 ms</span>
+            <span id="budget-share">USB p95 share: waiting for samples</span>
+            <span>20.0 ms target</span>
+          </div>
+        </div>
+
+        <div class="probe-row" id="probe-summary">
+          <span class="probe-label">On-demand 50-packet probe:</span>
+          <span class="mono" id="probe-status">Idle — click Run RTT Probe to measure live round-trip jitter.</span>
+        </div>
+      </section>
+
+      <section class="panel integrity-panel" aria-labelledby="integrity-heading">
+        <div class="panel-head">
+          <h2 id="integrity-heading">Link Integrity</h2>
+          <span class="panel-head-meta mono" id="reconnect-count">0 reconnects</span>
+        </div>
+
+        <dl class="metric-table">
+          <div class="metric-row">
+            <dt>Peak RX (Video / Data)</dt>
+            <dd class="mono" id="m-peak-rx">0.00 Mbps</dd>
+          </div>
+          <div class="metric-row">
+            <dt>Peak TX (Input / Ctrl)</dt>
+            <dd class="mono" id="m-peak-tx">0.00 Mbps</dd>
+          </div>
+          <div class="metric-row">
+            <dt>Total Transferred</dt>
+            <dd class="mono" id="m-total-bytes">0 B / 0 B</dd>
+          </div>
+          <div class="metric-row">
+            <dt>Batches (TX / RX)</dt>
+            <dd class="mono" id="m-batches">0 / 0</dd>
+          </div>
+          <div class="metric-row">
+            <dt>ZLP Pads Appended</dt>
+            <dd class="mono" id="m-zlp">0</dd>
+          </div>
+          <div class="metric-row">
+            <dt>Video Drops (Backpressure)</dt>
+            <dd class="mono" id="m-drops">0</dd>
+          </div>
+          <div class="metric-row">
+            <dt>Frame / Bad Batch Errors</dt>
+            <dd class="mono" id="m-frame-err">0</dd>
+          </div>
+          <div class="metric-row">
+            <dt>USB Errors (Tablet / PS5)</dt>
+            <dd class="mono" id="m-usb-err">0 / 0</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="panel chart-panel" aria-labelledby="chart-heading">
+        <div class="panel-head">
+          <h2 id="chart-heading">60-Second Throughput and RTT History</h2>
+          <div class="legend" aria-hidden="true">
+            <span class="legend-item"><span class="swatch sw-rx"></span>RX Mbps</span>
+            <span class="legend-item"><span class="swatch sw-tx"></span>TX Mbps</span>
+            <span class="legend-item"><span class="swatch sw-rtt"></span>RTT p95 (µs)</span>
+            <span class="legend-item"><span class="swatch sw-event"></span>Onset Event</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="history-chart" height="220" aria-label="60-second throughput and latency history chart"></canvas>
+          <div class="chart-empty" id="chart-empty">Waiting for first 1-second telemetry sample from tablet_usb_mux.</div>
+        </div>
+      </section>
+
+      <section class="panel ports-panel" aria-labelledby="ports-heading">
+        <div class="panel-head">
+          <h2 id="ports-heading">Sunshine and Moonlight Port Matrix</h2>
+          <div class="segmented" role="tablist" aria-label="Filter ports">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-port-filter="all">All (8)</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-port-filter="active">Active</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-port-filter="TCP">TCP</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-port-filter="UDP">UDP</button>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table" id="ports-table">
+            <thead>
+              <tr>
+                <th><button type="button" class="sort-btn" data-sort="port">Port</button></th>
+                <th><button type="button" class="sort-btn" data-sort="proto">Proto</button></th>
+                <th>Service Role</th>
+                <th><button type="button" class="sort-btn" data-sort="lane">Lane</button></th>
+                <th class="num"><button type="button" class="sort-btn" data-sort="active_flows">Flows</button></th>
+                <th class="num"><button type="button" class="sort-btn" data-sort="tx_bytes">Tablet → PS5</button></th>
+                <th class="num"><button type="button" class="sort-btn" data-sort="rx_bytes">PS5 → Tablet</button></th>
+                <th class="num"><button type="button" class="sort-btn" data-sort="pkts">Packets</button></th>
+                <th>State</th>
+              </tr>
+            </thead>
+            <tbody id="ports-tbody">
+              <tr><td colspan="9" class="empty-cell">Loading port counters...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel events-panel" aria-labelledby="events-heading">
+        <div class="panel-head">
+          <h2 id="events-heading">Session and Fault Log</h2>
+          <div class="segmented" role="tablist" aria-label="Filter event severity">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-ev-filter="all">All</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-ev-filter="issues">Warn &amp; Error</button>
+          </div>
+        </div>
+        <div class="event-list" id="event-list" role="log" aria-live="polite">
+          <div class="empty-cell">No events recorded yet.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Local offline bridge console · <span class="mono">127.0.0.1:47900</span> · zero external network requests</span>
+      <span id="footer-honesty">Physical PS5/tablet soak gates remain pending until run on target hardware.</span>
+    </footer>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
