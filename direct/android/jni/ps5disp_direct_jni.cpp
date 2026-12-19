@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,7 +45,7 @@ static uint64_t mono_us() {
 struct PcmRing {
   static constexpr uint32_t kCapFrames = 8192;
   static constexpr uint32_t kCapMask = kCapFrames - 1;
-  static constexpr uint32_t kMaxBufferedFrames = 1200; /* 25 ms cap */
+  static constexpr uint32_t kMaxBufferedFrames = 3072; /* 64 ms cap (~3 Avcap2 21.3 ms packets) */
 
   int16_t buf[kCapFrames * 2];
   std::atomic<uint32_t> write_idx{0};
@@ -652,9 +653,20 @@ static void net_loop(DirectState *st) {
             uint32_t ch = h.aux & 0xffffu;
             if (ch == 0) ch = 2;
             ensure_audio(st, sr ? sr : 48000, ch);
-            uint32_t frames = h.payload_len / (ch * sizeof(int16_t));
+            /* Avcap2 encoder=0 emits interleaved float32 stereo 48 kHz PCM (1024 frames = 8192 B). */
+            uint32_t frames = h.payload_len / (ch * sizeof(float));
             if (ch == 2 && frames > 0) {
-              st->pcm_ring.push(reinterpret_cast<const int16_t *>(payload), frames);
+              std::vector<int16_t> pcm16(static_cast<size_t>(frames) * 2u);
+              const uint8_t *src = payload;
+              for (uint32_t i = 0; i < frames * 2u; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, src + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+                if (!std::isfinite(v)) v = 0.0f;
+                else if (v > 1.0f) v = 1.0f;
+                else if (v < -1.0f) v = -1.0f;
+                pcm16[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
+              }
+              st->pcm_ring.push(pcm16.data(), frames);
             }
           }
         } else if (h.op == DIRECT_OP_PONG) {

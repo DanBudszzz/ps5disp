@@ -28,7 +28,7 @@ Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS
 ```
 
 - **Path A (primary full-featured bridge, Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight/Artemis on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF, including DualSense/gamepad input forwarding.
-- **Path B (experimental zero-Sunshine direct display + DualSense, `direct/`):** `ps5_direct_disp.elf` runs standby-first (reporting PS5 FW & profiles via `DIRECT_OP_HOST_INFO`) and, on `Start Display`, streams raw `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `INT16` PCM while binding a native virtual DualSense controller directly to the chosen PS5 user profile via `libSceMbus` (zero `"Who's using this controller?"` popup), forwarding buttons, sticks, triggers, 2-finger touchpad, optional gyro/accel, dual-motor rumble, and RGB lightbar color sync over the 28-byte `"PS5V"` protocol → FunctionFS AIO → `127.0.0.1:47950` → zero-Gradle `Ps5DispDirect.apk` (`Broadcast Preflight Launcher Deck` + `AMediaCodec` `KEY_LOW_LATENCY=1` + QTI vendor flags + `AAudio` `EXCLUSIVE` + `120 Hz` `SurfaceView` + In-Stream Quick Panel).
+- **Path B (experimental zero-Sunshine direct display + DualSense, `direct/`):** `ps5_direct_disp.elf` runs standby-first (reporting PS5 FW & profiles via `DIRECT_OP_HOST_INFO`) and, on `Start Display`, streams raw `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `float32` PCM (converted to `int16` for `AAudio`) while binding a native virtual DualSense controller directly to the chosen PS5 user profile via `libSceMbus` (zero `"Who's using this controller?"` popup), forwarding buttons, sticks, triggers, 2-finger touchpad, optional gyro/accel, dual-motor rumble, and RGB lightbar color sync over the 28-byte `"PS5V"` protocol → FunctionFS AIO → `127.0.0.1:47950` → zero-Gradle `Ps5DispDirect.apk` (`Broadcast Preflight Launcher Deck` + `AMediaCodec` `KEY_LOW_LATENCY=1` + QTI vendor flags + `AAudio` `EXCLUSIVE` + `120 Hz` `SurfaceView` + In-Stream Quick Panel).
 
 ---
 
@@ -105,7 +105,7 @@ Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2
 |---|---|---|---|
 | Transport stack | Sunshine + ENet + FEC + RTSP + Opus + 4-lane mux | Raw `"PS5V"` (28 B hdr) + FunctionFS AIO + `127.0.0.1:47950` | Zero middleware |
 | Video codec / res | HEVC `1920x1080@60` (`83.8 Mbps` cap) | HEVC `1920x1080@60` (`80 Mbps` cap; `3.50–4.78 Mbps` idle menu) | Parity |
-| Audio | Opus over UDP `48000` | Raw 48 kHz stereo `INT16` PCM → `AAudio` (`burst=192`, `EXCLUSIVE`) | Zero Opus latency |
+| Audio | Opus over UDP `48000` | Raw 48 kHz stereo `float32` PCM → `int16` `AAudio` (`burst=192`, `EXCLUSIVE`, `64 ms` cap) | Zero Opus latency |
 | Measured `dec_avg_ms` | `9.83 ms` | **`6.59 ms`** (`5.91–7.29 ms` over 10 s) | **`-3.24 ms` (`-33%`)** |
 | Measured `dec_p95_ms` | N/A (avg only in overlay) | **`8.58 ms`** (`7.71–10.03 ms` over 10 s) | Below Path A avg |
 | USB / transport RTT | `1–2 ms` (`1 ms` var) | **`1.39 ms`** median (`1.00–4.23 ms`; `0.87–1.16 ms` first run) | Parity / tighter |
