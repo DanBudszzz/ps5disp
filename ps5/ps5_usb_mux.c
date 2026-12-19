@@ -17,6 +17,10 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(PS5DISP_HOST_SIM)
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 
 #define LOG(fmt, ...) fprintf(stderr, "ps5-usb-mux: " fmt "\n", ##__VA_ARGS__)
 
@@ -682,6 +686,33 @@ static void ps5_pidfile_release(void) {
   if (ours) unlink(PS5_MUX_PIDFILE);
 }
 
+static int is_rfc1918_ipv4(uint32_t host_order) {
+  if ((host_order & 0xff000000u) == 0x0a000000u) return 1; /* 10.0.0.0/8 */
+  if ((host_order & 0xfff00000u) == 0xac100000u) return 1; /* 172.16.0.0/12 */
+  if ((host_order & 0xffff0000u) == 0xc0a80000u) return 1; /* 192.168.0.0/16 */
+  return 0;
+}
+
+static int detect_ps5_lan_ipv4(char *out, size_t cap) {
+  struct ifaddrs *ifas = NULL;
+  if (getifaddrs(&ifas) != 0 || !ifas) return -1;
+  int found = -1;
+  for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+    if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+    const struct sockaddr_in *sin =
+        (const struct sockaddr_in *)ifa->ifa_addr;
+    uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+    if (!is_rfc1918_ipv4(ip_h)) continue;
+    if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap)) {
+      found = 0;
+      break;
+    }
+  }
+  freeifaddrs(ifas);
+  return found;
+}
+
 static void run_ps5_mux(struct mux_state *m) {
   while (!g_stop) {
     struct ps5_usb_dev dev;
@@ -820,10 +851,12 @@ int main(int argc, char **argv) {
   struct options opt;
   memset(&opt, 0, sizeof(opt));
   opt.target_host = "127.0.0.1";
+  int explicit_target = 0;
 
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--target-host") && i + 1 < argc) {
       opt.target_host = argv[++i];
+      explicit_target = 1;
     } else if (!strcmp(argv[i], "--port-offset") && i + 1 < argc) {
       opt.port_offset = (int)strtol(argv[++i], NULL, 10);
     } else if (!strcmp(argv[i], "--dev") && i + 1 < argc) {
@@ -849,6 +882,15 @@ int main(int argc, char **argv) {
   struct mux_state m;
   memset(&m, 0, sizeof(m));
   m.opt = &opt;
+#if !defined(PS5DISP_HOST_SIM)
+  char lan_ip[INET_ADDRSTRLEN];
+  if (!explicit_target && detect_ps5_lan_ipv4(lan_ip, sizeof(lan_ip)) == 0) {
+    opt.target_host = lan_ip;
+    LOG("target_host=%s (PS5 local LAN IP -> kernel loopback, disables "
+        "Sunshine internet pacing)",
+        opt.target_host);
+  }
+#endif
   if (inet_pton(AF_INET, opt.target_host, &m.target_addr) != 1) {
     LOG("invalid --target-host %s", opt.target_host);
     return 2;

@@ -34,8 +34,20 @@ sleep 3
     echo "$!" >"$PIDFILE"
     echo "started tablet_usb_mux pid=$(cat "$PIDFILE")"
   fi
+  if command -v settings >/dev/null 2>&1; then
+    settings put system peak_refresh_rate 120.0 >/dev/null 2>&1 || true
+    settings put system min_refresh_rate 120.0 >/dev/null 2>&1 || true
+    settings put system user_refresh_rate 120 >/dev/null 2>&1 || true
+    settings put system miui_refresh_rate 120 >/dev/null 2>&1 || true
+    settings put secure user_refresh_rate 120 >/dev/null 2>&1 || true
+  fi
   sleep 1
   for _p in $(pidof tablet_usb_mux 2>/dev/null || cat "$PIDFILE" 2>/dev/null || true); do
-    renice -n -20 -p "$_p" >/dev/null 2>&1 && echo "renice -20 pid=$_p" || true
+    command -v taskset >/dev/null 2>&1 && taskset -p f0 "$_p" >/dev/null 2>&1 && echo "taskset f0 pid=$_p" || true
+    if command -v chrt >/dev/null 2>&1 && chrt -f -p "$_p" 50 >/dev/null 2>&1; then
+      echo "chrt SCHED_FIFO 50 pid=$_p"
+    else
+      renice -n -20 -p "$_p" >/dev/null 2>&1 && echo "renice -20 pid=$_p" || true
+    fi
   done
 } >>"$BOOT_LOG" 2>&1

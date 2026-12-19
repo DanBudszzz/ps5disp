@@ -49,8 +49,21 @@ fi
 echo "Operator Console: http://127.0.0.1:${HTTP_PORT}"
 echo "Client Host:      127.0.0.1"
 
+if command -v settings >/dev/null 2>&1; then
+  settings put system peak_refresh_rate 120.0 >/dev/null 2>&1 || true
+  settings put system min_refresh_rate 120.0 >/dev/null 2>&1 || true
+  settings put system user_refresh_rate 120 >/dev/null 2>&1 || true
+  settings put system miui_refresh_rate 120 >/dev/null 2>&1 || true
+  settings put secure user_refresh_rate 120 >/dev/null 2>&1 || true
+fi
+
 for _p in $(pidof tablet_usb_mux 2>/dev/null || cat "$PIDFILE" 2>/dev/null || true); do
-  renice -n -20 -p "$_p" >/dev/null 2>&1 || true
+  command -v taskset >/dev/null 2>&1 && taskset -p f0 "$_p" >/dev/null 2>&1 || true
+  if command -v chrt >/dev/null 2>&1 && chrt -f -p "$_p" 50 >/dev/null 2>&1; then
+    :
+  else
+    renice -n -20 -p "$_p" >/dev/null 2>&1 || true
+  fi
 done
 
 if [ "$LAUNCH_MOONLIGHT" = "1" ] && [ -z "$LAUNCH_CLIENT" ]; then
