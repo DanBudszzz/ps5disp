@@ -1,0 +1,7 @@
+build/
+*.o
+*.elf
+tablet/ps5disp_sink
+tablet/ps5disp_sink-aarch64
+tests/test_proto
+ps5_klog*.log
