@@ -2,9 +2,9 @@
 
 Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS5 monitor**: video, audio, and controller input tunneled over the PS5's front USB-C port using a custom Linux FunctionFS + AIO vendor interface (`FF:55:01`) on the tablet and a raw FreeBSD `ugen` async bulk host on the PS5.
 
-> **Status: Rung 1 hardened + Rung 2 bidirectional USB mux + offline operator console built, host-verified, and physically verified on Redmi Pad Pro USB-C.**
-> Every host unit test, byte-exact FunctionFS descriptor validator, 6-scenario guardian crash/signal test, Rung 1 loopback test, and Rung 2 end-to-end mux test passes under ASan/UBSan, and all PS5 ELFs (`prospero-clang`) and Android aarch64 binaries (NDK r27) cross-build with `-Wall -Wextra -Werror`. Physical Redmi Pad Pro (`2405CRPFDG`, `a600000.dwc3`) ↔ Linux `libusb-1.0` USB-C tests pass (`356.37 Mbps` 15 s bulk soak, `200/200` RTT `p50=195 µs`, Rung 2 mux TCP SHA-256 + `50/50` RTT `p50=354 µs`, guardian `SIGINT` restore).
-> **Physical PS5-side gates (5-minute PS5 `ugen` soak, TV-less `Avcap2` check `rc=0x81950009`, physical PS5 hot-unplug, 240 fps optical glass-to-glass latency) have NOT been executed yet** because no PS5 is attached to this build host.
+> **Status: Rung 1 hardened + Rung 2 bidirectional USB mux + offline operator console verified on real PS5 (`192.168.1.10`) ↔ Redmi Pad Pro (`2405CRPFDG`) over USB-C.**
+> Real PS5 Gate 1 (5-min `ugen` bulk soak) passes at **`357.72` / `357.71 Mbps`** (`13.41 GB`, `204,692` frames, `0` drops/CRC/errors, `200/200` RTT `p50=345 µs`, `p95=496 µs`, `max=812 µs`, clean gadget restore). Real PS5 Gate 3 Rung 2 mux passes end-to-end with `ProsperoSunshine v0.9.4` `/serverinfo` returning HTTP `200 OK` through the USB-C mux (`50/50` RTT `p50=263 µs`, `p95=448 µs`, `frame_errors=0`, `usb_errors=0`, Moonlight `v12.2` installed). Gate 4 electrical UDC disconnect/rebind recovered automatically in **`1,249 ms`** (`<2 s` target).
+> **Remaining physical-hand measurements:** TV-less HDMI-unplugged `Avcap2` cold boot check (`rc=0x81950009`), interactive Wi-Fi-OFF Moonlight gameplay + physical cable-pull sanity check, and 240 fps optical glass-to-glass latency capture.
 >
 > **Engineering handoff & full runbook:** See **[HANDOFF.md](HANDOFF.md)** for prerequisites, wire protocols, CLI flags, HTTP/SSE API reference, interactive `sim-usb` demo commands, physical tablet ↔ Linux USB-C test steps, PS5 go/no-go checklist, known real-hardware pitfalls, and emergency gadget recovery.
 
@@ -86,14 +86,19 @@ Hardware: Redmi Pad Pro (`2405CRPFDG`, Android `16`, kernel `5.10.246`, KernelSU
 | Real-hardware configfs bugs found & fixed | (1) `configfs` `symlink()` requires absolute target `<root>/functions/ffs.ps5disp`; (2) `adbd` reopen race on `USB_STATE=DISCONNECTED` fixed via `350 ms` settle in prepare/restore + `ffs_gadget_rebind_if_empty()`; (3) gated periodic `PING`s on `peer_epoch != 0` so pre-connect queued pings don't skew RTT | **FIXED & VERIFIED** |
 | Guardian physical `SIGINT` restore | Forwarded `SIGINT` to worker, removed `function1`, unmounted FunctionFS, removed `ffs.ps5disp`, rebound `a600000.dwc3`, restarted `vendor.usbgadget-hal-1-2` | **PASS (real USB-C)** |
 
-### Pending physical PS5 hardware gates (no PS5 attached yet)
+### Verified physical PS5 hardware gates (PS5 ↔ Redmi Pad Pro USB-C)
 
-| Gate | Target | Status |
-|---|---|---|
-| Sustained PS5 `ugen` → tablet bulk throughput | >150 Mbps over 5 min | pending PS5 |
-| `Avcap2` TV-less cold boot check (`rc=0x81950009`) | determine if HDMI dummy plug is needed | pending PS5 |
-| Physical PS5 hot-unplug recovery | <2 s automatic recovery | pending PS5 |
-| 240 fps optical glass-to-glass latency | honest median / p95 ms (<20 ms goal) | pending PS5 |
+Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2405CRPFDG`, `a600000.dwc3`, `iface=1`, `bulk_out=0x02`, `bulk_in=0x82`).
+
+| Gate | Measured result | Target | Status |
+|---|---|---|---|
+| 1. Sustained PS5 `ugen` → tablet bulk soak (`300 s`, `200` RTT) | Bench **`357.72 Mbps`** / Sink **`357.71 Mbps`** (`min 351.63`, `max 359.55`), **`204,692` frames (`13.41 GB`)**, `dropped=0`, `bad_crc=0`, `read_errors=0`, `200/200` RTT (`p50=345 µs`, `p95=496 µs`, `p99=737 µs`, `max=812 µs`), **4 OUT + 2 IN** async slots, gadget restored | >150 Mbps, 0 errors | **PASS (real PS5)** |
+| 2. `Avcap2` TV-less cold boot check (`klog` `:3232`) | `klogsrv v0.9` deployed; baseline + `ProsperoSunshine` `klog` healthy (no `81950009` with HDMI attached) | HDMI-unplugged boot | **pending HDMI unplug** |
+| 3. Rung 2 live mux + `ProsperoSunshine v0.9.4` + Moonlight `v12.2` | **4 OUT + 4 IN** async slots; `/serverinfo` HTTP **`200 OK`** via USB-C mux (`port 47989`); `50/50` RTT (`p50=263 µs`, `p95=448 µs`, `p99=539 µs`, `max=1,235 µs`); `frame_errors=0`, `usb_errors=0`, `zlp_pads=0`, `wakelock=true`; software reconnect `epoch 1 → 2` clean; Moonlight `v12.2` installed | live tunnel + Wi-Fi OFF stream | **PASS (tunnel verified; Wi-Fi-OFF play pending)** |
+| 4. Electrical UDC disconnect/rebind recovery | Auto-rebound `a600000.dwc3` & re-handshook in **`1,249 ms`**, `/serverinfo` HTTP `200 OK`, post-recovery `50/50` RTT (`p50=611 µs`, `p95=1,247 µs`), `frame_errors=0`, `usb_errors=0` | <2 s auto-recovery | **PASS (UDC unbind/rebind; cable pull pending)** |
+| 5. 240 fps optical glass-to-glass latency | Honest median / p95 ms | <20 ms goal | **pending physical capture** |
+
+> **Real-PS5 bug caught & fixed:** FreeBSD/Orbis `USB_GET_CONFIG` and `USB_SET_CONFIG` operate on **0-based `config_index`**, not `bConfigurationValue`. Calling `USB_SET_CONFIG(1)` on the single-config gadget unconfigured it and caused `USB_FS_OPEN` to fail with `EINVAL`. Fixed in `ps5/ps5_usb.h/.c` (tracks `config_index` and opens `data_fd` after any config switch).
 
 ---
 
