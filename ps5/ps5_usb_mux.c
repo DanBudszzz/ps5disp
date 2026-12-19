@@ -29,6 +29,7 @@
 #define PEER_TIMEOUT_NS 3000000000ull
 #define STATS_INTERVAL_NS 500000000ull
 #define UDP_IDLE_NS 60000000000ull
+#define PS5_MUX_PIDFILE "/data/ps5disp_mux.pid"
 
 struct options {
   const char *target_host;
@@ -635,6 +636,52 @@ static void run_sim_mux(struct mux_state *m) {
 #endif
 
 #if !defined(PS5DISP_HOST_SIM)
+static void ps5_pidfile_takeover(void) {
+  pid_t me = getpid();
+  FILE *rf = fopen(PS5_MUX_PIDFILE, "r");
+  if (rf) {
+    long old_l = 0;
+    if (fscanf(rf, "%ld", &old_l) == 1 && old_l > 1 && (pid_t)old_l != me) {
+      pid_t old_pid = (pid_t)old_l;
+      if (kill(old_pid, 0) == 0) {
+        LOG("replacing previous ps5_usb_mux pid=%ld", old_l);
+        kill(old_pid, SIGTERM);
+        int alive = 1;
+        for (int i = 0; i < 30; ++i) {
+          usleep(50 * 1000);
+          if (kill(old_pid, 0) != 0) {
+            alive = 0;
+            break;
+          }
+        }
+        if (alive) {
+          LOG("previous pid=%ld ignored SIGTERM; sending SIGKILL", old_l);
+          kill(old_pid, SIGKILL);
+          usleep(100 * 1000);
+        }
+      }
+    }
+    fclose(rf);
+  }
+  FILE *wf = fopen(PS5_MUX_PIDFILE, "w");
+  if (wf) {
+    fprintf(wf, "%ld\n", (long)me);
+    fclose(wf);
+  } else {
+    LOG("warn: could not write %s: %s", PS5_MUX_PIDFILE, strerror(errno));
+  }
+}
+
+static void ps5_pidfile_release(void) {
+  pid_t me = getpid();
+  FILE *rf = fopen(PS5_MUX_PIDFILE, "r");
+  if (!rf) return;
+  long cur = 0;
+  int ours = (fscanf(rf, "%ld", &cur) == 1 && (pid_t)cur == me);
+  fclose(rf);
+  if (ours) unlink(PS5_MUX_PIDFILE);
+}
+
 static void run_ps5_mux(struct mux_state *m) {
   while (!g_stop) {
     struct ps5_usb_dev dev;
@@ -821,7 +868,9 @@ int main(int argc, char **argv) {
   }
   run_sim_mux(&m);
 #else
+  ps5_pidfile_takeover();
   run_ps5_mux(&m);
+  ps5_pidfile_release();
 #endif
 
   close_all_flows(&m);
