@@ -710,9 +710,22 @@ static void run_ps5_mux(struct mux_state *m) {
       }
       if (detached) break;
 
-      /* Submit priority-packed TX batches onto free Bulk OUT slots. */
-      for (int i = 0; i < sess.n_out && !ps5disp_mux_txq_empty(&m->txq); ++i) {
+      /* Submit priority-packed TX batches onto free Bulk OUT slots.
+       * Cap to 2 batches per tick for fairness, and reserve 2 of 4 OUT slots
+       * for CTRL/RT traffic so ENet input/audio never waits behind 256 KB
+       * (~5.7 ms at HS bulk rate) of video queued inside xHCI. */
+      int in_flight_out = 0;
+      for (int i = 0; i < sess.n_out; ++i) {
+        if (sess.slots[i].in_flight) in_flight_out++;
+      }
+      int submitted = 0;
+      for (int i = 0;
+           i < sess.n_out && submitted < 2 && !ps5disp_mux_txq_empty(&m->txq);
+           ++i) {
         if (sess.slots[i].in_flight) continue;
+        int have_hp = (m->txq.lanes[MUX_LANE_CTRL].count > 0 ||
+                       m->txq.lanes[MUX_LANE_RT].count > 0);
+        if (!have_hp && sess.n_out >= 4 && in_flight_out >= 2) break;
         size_t wlen = ps5disp_mux_txq_pack_batch(&m->txq, sess.slots[i].buf,
                                                  PS5DISP_MUX_XFER_SIZE);
         if (!wlen) break;
@@ -722,6 +735,8 @@ static void run_ps5_mux(struct mux_state *m) {
           detached = 1;
           break;
         }
+        in_flight_out++;
+        submitted++;
         m->tx_bytes += (uint64_t)wlen;
       }
       if (detached) break;
