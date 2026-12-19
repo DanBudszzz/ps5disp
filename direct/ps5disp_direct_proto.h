@@ -46,13 +46,17 @@ enum {
   DIRECT_OP_PAD_OUTPUT = 10,
   DIRECT_OP_HOST_INFO = 11,
   DIRECT_OP_STREAM_CTRL = 12,
+  DIRECT_OP_DAEMON_CFG = 13,
+  DIRECT_OP_DAEMON_STATUS = 14,
 };
 
 #define PS5DISP_DIRECT_PAD_STATE_SIZE   24u
 #define PS5DISP_DIRECT_PAD_MOTION_SIZE  24u
-#define PS5DISP_DIRECT_PAD_OUTPUT_SIZE  8u
+#define PS5DISP_DIRECT_PAD_OUTPUT_SIZE  32u
 #define PS5DISP_DIRECT_STREAM_CTRL_SIZE 16u
+#define PS5DISP_DIRECT_DAEMON_CFG_SIZE  8u
 #define PS5DISP_DIRECT_HOST_INFO_MAX    1024u
+#define PS5DISP_DIRECT_DAEMON_STAT_MAX  512u
 
 /* DIRECT_OP_STREAM_CTRL actions */
 enum {
@@ -60,6 +64,7 @@ enum {
   DIRECT_CTRL_START = 1,
   DIRECT_CTRL_QUERY_INFO = 2,
   DIRECT_CTRL_REOPEN_PAD = 3,
+  DIRECT_CTRL_PAD_ONLY = 4,
 };
 
 /* DIRECT_OP_STREAM_CTRL flags */
@@ -91,6 +96,17 @@ struct ps5disp_direct_pad_output {
   uint8_t color_g;
   uint8_t color_b;
   uint8_t flags;
+  uint8_t reserved[2];
+  uint8_t triggers[24]; /* PS5 ps_pad_output.triggers: [1..11]=L2, [12..22]=R2 */
+};
+
+struct ps5disp_direct_daemon_cfg {
+  uint8_t hidraw_forward;
+  uint8_t rumble_en;
+  uint8_t lightbar_en;
+  uint8_t triggers_en;
+  uint8_t gyro_en;
+  uint8_t grab_evdev;
   uint8_t reserved[2];
 };
 
@@ -311,11 +327,12 @@ static inline void ps5disp_direct_encode_pad_output(
   out[5] = o->flags;
   out[6] = o->reserved[0];
   out[7] = o->reserved[1];
+  memcpy(out + 8, o->triggers, 24);
 }
 
 static inline int ps5disp_direct_decode_pad_output(
     const uint8_t *in, size_t len, struct ps5disp_direct_pad_output *o) {
-  if (len < PS5DISP_DIRECT_PAD_OUTPUT_SIZE) return -1;
+  if (len < 8u) return -1;
   o->motor_heavy = in[0];
   o->motor_light = in[1];
   o->color_r = in[2];
@@ -324,6 +341,38 @@ static inline int ps5disp_direct_decode_pad_output(
   o->flags = in[5];
   o->reserved[0] = in[6];
   o->reserved[1] = in[7];
+  if (len >= PS5DISP_DIRECT_PAD_OUTPUT_SIZE) {
+    memcpy(o->triggers, in + 8, 24);
+  } else {
+    memset(o->triggers, 0, 24);
+  }
+  return 0;
+}
+
+static inline void ps5disp_direct_encode_daemon_cfg(
+    uint8_t out[PS5DISP_DIRECT_DAEMON_CFG_SIZE],
+    const struct ps5disp_direct_daemon_cfg *c) {
+  out[0] = c->hidraw_forward;
+  out[1] = c->rumble_en;
+  out[2] = c->lightbar_en;
+  out[3] = c->triggers_en;
+  out[4] = c->gyro_en;
+  out[5] = c->grab_evdev;
+  out[6] = c->reserved[0];
+  out[7] = c->reserved[1];
+}
+
+static inline int ps5disp_direct_decode_daemon_cfg(
+    const uint8_t *in, size_t len, struct ps5disp_direct_daemon_cfg *c) {
+  if (len < PS5DISP_DIRECT_DAEMON_CFG_SIZE) return -1;
+  c->hidraw_forward = in[0];
+  c->rumble_en = in[1];
+  c->lightbar_en = in[2];
+  c->triggers_en = in[3];
+  c->gyro_en = in[4];
+  c->grab_evdev = in[5];
+  c->reserved[0] = in[6];
+  c->reserved[1] = in[7];
   return 0;
 }
 

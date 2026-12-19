@@ -90,14 +90,34 @@ int main(void) {
   CHECK(ps5disp_direct_decode_motion(mbuf, sizeof(mbuf), &pm_out) == 0, "motion decode");
   CHECK(memcmp(&pm_in, &pm_out, sizeof(pm_in)) == 0, "motion fields");
 
-  /* 6. PAD_OUTPUT roundtrip */
-  struct ps5disp_direct_pad_output po_in = {180, 90, 0x55, 0x90, 0xf5, 1, {0, 0}}, po_out;
+  /* 6. PAD_OUTPUT roundtrip (32 B w/ triggers + 8 B legacy backwards compat) */
+  struct ps5disp_direct_pad_output po_in, po_out;
+  memset(&po_in, 0, sizeof(po_in));
+  po_in.motor_heavy = 180; po_in.motor_light = 90;
+  po_in.color_r = 0x55; po_in.color_g = 0x90; po_in.color_b = 0xf5;
+  po_in.flags = 1;
+  po_in.triggers[1] = 0x21; po_in.triggers[2] = 0x05;
+  po_in.triggers[12] = 0x26; po_in.triggers[13] = 0xff;
   uint8_t obuf[PS5DISP_DIRECT_PAD_OUTPUT_SIZE];
   ps5disp_direct_encode_pad_output(obuf, &po_in);
+  CHECK(ps5disp_direct_decode_pad_output(obuf, 7, &po_out) == -1, "output short");
+  CHECK(ps5disp_direct_decode_pad_output(obuf, 8, &po_out) == 0 &&
+        po_out.triggers[1] == 0 && po_out.motor_heavy == 180, "output legacy 8B");
   CHECK(ps5disp_direct_decode_pad_output(obuf, sizeof(obuf), &po_out) == 0, "output decode");
   CHECK(po_out.motor_heavy == 180 && po_out.motor_light == 90 &&
-        po_out.color_r == 0x55 && po_out.color_g == 0x90 && po_out.color_b == 0xf5,
-        "output fields");
+        po_out.color_r == 0x55 && po_out.color_g == 0x90 && po_out.color_b == 0xf5 &&
+        po_out.triggers[1] == 0x21 && po_out.triggers[2] == 0x05 &&
+        po_out.triggers[12] == 0x26 && po_out.triggers[13] == 0xff,
+        "output fields+triggers");
+
+  /* 6b. DAEMON_CFG roundtrip */
+  struct ps5disp_direct_daemon_cfg dc_in = {1, 1, 1, 1, 0, 1, {0, 0}}, dc_out;
+  uint8_t dbuf[PS5DISP_DIRECT_DAEMON_CFG_SIZE];
+  ps5disp_direct_encode_daemon_cfg(dbuf, &dc_in);
+  CHECK(ps5disp_direct_decode_daemon_cfg(dbuf, sizeof(dbuf) - 1, &dc_out) == -1, "dcfg short");
+  CHECK(ps5disp_direct_decode_daemon_cfg(dbuf, sizeof(dbuf), &dc_out) == 0 &&
+        dc_out.hidraw_forward == 1 && dc_out.triggers_en == 1 &&
+        dc_out.gyro_en == 0 && dc_out.grab_evdev == 1, "dcfg fields");
 
   /* 7. STREAM_CTRL roundtrip */
   struct ps5disp_direct_stream_ctrl sc_in = {DIRECT_CTRL_START, 1, 4, 1, 80,

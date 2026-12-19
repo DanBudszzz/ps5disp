@@ -23,8 +23,8 @@ test_direct_proto: test_direct_proto.c ps5disp_direct_proto.h
 ps5_direct_disp.elf: ps5_direct_disp.c ps5disp_direct_proto.h ../ps5/ps5_usb.c ../ps5/ps5_usb.h $(CAP_SRCS)
 	$(PROSPERO_CC) -O2 -g -Wall -Wextra -std=c11 $(CAP_INCS) -o $@ ps5_direct_disp.c ../ps5/ps5_usb.c $(CAP_SRCS) -lSceUserService -lpthread
 
-tablet/ps5disp_direct_daemon-aarch64: tablet/ps5disp_direct_daemon.c ps5disp_direct_proto.h ../tablet/ffs_gadget.c ../tablet/ffs_aio.c ../common/ps5disp_crc32.c
-	$(ANDROID_CC) -O2 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I. -I../tablet -I../common -o $@ tablet/ps5disp_direct_daemon.c ../tablet/ffs_gadget.c ../tablet/ffs_aio.c ../common/ps5disp_crc32.c
+tablet/ps5disp_direct_daemon-aarch64: tablet/ps5disp_direct_daemon.c tablet/dualsense_hidraw.c tablet/dualsense_hidraw.h ps5disp_direct_proto.h ../tablet/ffs_gadget.c ../tablet/ffs_aio.c ../common/ps5disp_crc32.c
+	$(ANDROID_CC) -O2 -g -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I. -I../tablet -I../common -o $@ tablet/ps5disp_direct_daemon.c tablet/dualsense_hidraw.c ../tablet/ffs_gadget.c ../tablet/ffs_aio.c ../common/ps5disp_crc32.c
 	$(ANDROID_STRIP) --strip-unneeded $@
 
 clean:

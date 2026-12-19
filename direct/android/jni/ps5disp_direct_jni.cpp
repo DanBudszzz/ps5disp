@@ -172,6 +172,7 @@ struct DirectState {
   double last_dec_p95 = 0.0;
   double last_pace_p95 = 0.0;
   std::string host_info_json = "null";
+  std::string daemon_status_json = "null";
   std::vector<uint32_t> dec_samples_us;
   std::vector<uint32_t> pace_dev_us;
 
@@ -762,6 +763,10 @@ static void net_loop(DirectState *st) {
             st->host_info_json = js;
           }
           LOGI("host_info: %s", js.c_str());
+        } else if (h.op == DIRECT_OP_DAEMON_STATUS) {
+          std::string js(reinterpret_cast<const char *>(payload), h.payload_len);
+          std::lock_guard<std::mutex> lk(st->stat_mu);
+          st->daemon_status_json = js;
         } else if (h.op == DIRECT_OP_PAD_OUTPUT) {
           struct ps5disp_direct_pad_output po;
           if (ps5disp_direct_decode_pad_output(payload, h.payload_len, &po) == 0 &&
@@ -1078,6 +1083,46 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetSmoothPacing(JNIEnv * /*env*/,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeSetDaemonCfg(
+    JNIEnv * /*env*/, jclass /*cls*/, jboolean hidrawForward, jboolean rumble,
+    jboolean lightbar, jboolean triggers, jboolean gyro, jboolean grabEvdev) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  struct ps5disp_direct_daemon_cfg dc;
+  dc.hidraw_forward = hidrawForward ? 1 : 0;
+  dc.rumble_en = rumble ? 1 : 0;
+  dc.lightbar_en = lightbar ? 1 : 0;
+  dc.triggers_en = triggers ? 1 : 0;
+  dc.gyro_en = gyro ? 1 : 0;
+  dc.grab_evdev = grabEvdev ? 1 : 0;
+  dc.reserved[0] = 0;
+  dc.reserved[1] = 0;
+  uint8_t buf[PS5DISP_DIRECT_DAEMON_CFG_SIZE];
+  ps5disp_direct_encode_daemon_cfg(buf, &dc);
+  send_record_locked(g_st, DIRECT_OP_DAEMON_CFG, 0,
+                     g_st->seq_ctrl.fetch_add(1, std::memory_order_relaxed) + 1,
+                     0, mono_us(), buf, sizeof(buf));
+  LOGI("DaemonCfg fwd=%d rumble=%d light=%d trig=%d gyro=%d grab=%d",
+       dc.hidraw_forward, dc.rumble_en, dc.lightbar_en,
+       dc.triggers_en, dc.gyro_en, dc.grab_evdev);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeStartPadOnly(
+    JNIEnv * /*env*/, jclass /*cls*/, jboolean rumbleEnable, jint userId) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  g_st->streaming.store(false, std::memory_order_release);
+  struct ps5disp_direct_stream_ctrl sc;
+  std::memset(&sc, 0, sizeof(sc));
+  sc.action = DIRECT_CTRL_PAD_ONLY;
+  sc.flags = DIRECT_CTRL_FLAG_PAD | (rumbleEnable ? DIRECT_CTRL_FLAG_RUMBLE : 0);
+  sc.user_id = static_cast<uint32_t>(userId);
+  send_stream_ctrl(g_st, sc);
+  LOGI("StartPadOnly rumble=%d user=0x%x", rumbleEnable ? 1 : 0, sc.user_id);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_ps5disp_direct_DirectBridge_nativeSendPadState(
     JNIEnv * /*env*/, jclass /*cls*/, jint buttons, jint lx, jint ly, jint rx, jint ry,
     jint l2, jint r2, jint touchCount, jint t0Id, jint t0x, jint t0y,
@@ -1129,7 +1174,7 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
   std::lock_guard<std::mutex> lk(g_mu);
   if (!g_st) return env->NewStringUTF("{\"connected\":false,\"host_info\":null}");
   double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0, pp95 = 0.0;
-  std::string hinfo, cimpl;
+  std::string hinfo, dstat, cimpl;
   {
     std::lock_guard<std::mutex> slk(g_st->stat_mu);
     fps = g_st->last_fps;
@@ -1138,20 +1183,22 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
     dp95 = g_st->last_dec_p95;
     pp95 = g_st->last_pace_p95;
     hinfo = g_st->host_info_json;
+    dstat = g_st->daemon_status_json;
   }
   {
     std::lock_guard<std::mutex> clk(g_st->codec_mu);
     cimpl = g_st->codec_impl;
   }
   double rtt = static_cast<double>(g_st->last_rtt_us.load(std::memory_order_relaxed)) * 1e-3;
-  char buf[2200];
+  char buf[2800];
   std::snprintf(
       buf, sizeof(buf),
       "{\"connected\":%s,\"streaming\":%s,\"usb_rtt_ms\":%.2f,\"codec\":\"%s\","
       "\"codec_impl\":\"%s\",\"smooth_pacing\":%s,"
       "\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
       "\"dec_avg_ms\":%.2f,\"dec_p95_ms\":%.2f,\"pace_p95_ms\":%.2f,"
-      "\"audio_cb\":%llu,\"drops\":%llu,\"pad_tx\":%llu,\"host_info\":%s}",
+      "\"audio_cb\":%llu,\"drops\":%llu,\"pad_tx\":%llu,"
+      "\"host_info\":%s,\"daemon_status\":%s}",
       g_st->connected.load(std::memory_order_relaxed) ? "true" : "false",
       g_st->streaming.load(std::memory_order_relaxed) ? "true" : "false",
       rtt, g_st->cfg_hevc ? "HEVC" : "H.264", cimpl.c_str(),
@@ -1160,6 +1207,6 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
       static_cast<unsigned long long>(g_st->audio_cbs.load(std::memory_order_relaxed)),
       static_cast<unsigned long long>(g_st->drops.load(std::memory_order_relaxed)),
       static_cast<unsigned long long>(g_st->pad_tx.load(std::memory_order_relaxed)),
-      hinfo.c_str());
+      hinfo.c_str(), dstat.c_str());
   return env->NewStringUTF(buf);
 }

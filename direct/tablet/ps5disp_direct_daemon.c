@@ -8,6 +8,7 @@
  */
 
 #include "ps5disp_direct_proto.h"
+#include "dualsense_hidraw.h"
 #include "ffs_aio.h"
 #include "ffs_gadget.h"
 
@@ -94,6 +95,9 @@ struct direct_daemon {
   size_t last_host_info_len;
   uint8_t client_rx[8192];
   size_t client_rx_len;
+  struct ds_hidraw ds;
+  struct ps5disp_direct_daemon_cfg cfg;
+  int pad_only_mode;
   uint64_t rx_bytes;
   uint64_t rx_frames;
   uint64_t rx_audio;
@@ -101,6 +105,35 @@ struct direct_daemon {
   uint64_t drop_pkts;
   uint64_t usb_errs;
 };
+
+static void client_queue_bytes(struct direct_daemon *d, const uint8_t *data,
+                               size_t len, int is_critical);
+
+static void send_daemon_status(struct direct_daemon *d) {
+  if (d->client_fd < 0) return;
+  char json[PS5DISP_DIRECT_DAEMON_STAT_MAX];
+  int n = snprintf(
+      json, sizeof(json),
+      "{\"hidraw\":%d,\"grabbed\":%d,\"bt\":%d,\"vid\":%u,\"pid\":%u,"
+      "\"batt\":%d,\"pad_only\":%d,\"hid_tx\":%llu,\"hid_out\":%llu,"
+      "\"name\":\"%s\"}",
+      d->ds.hid_fd >= 0 ? 1 : 0,
+      d->ds.grabbed ? 1 : 0,
+      d->ds.is_bt ? 1 : 0,
+      (unsigned)d->ds.vid,
+      (unsigned)d->ds.pid,
+      d->ds.batt_pct,
+      d->pad_only_mode ? 1 : 0,
+      (unsigned long long)d->ds.tx_reports,
+      (unsigned long long)d->ds.out_reports,
+      d->ds.name[0] ? d->ds.name : "");
+  if (n <= 0 || (size_t)n >= sizeof(json)) return;
+  uint8_t pkt[PS5DISP_DIRECT_HDR_SIZE + PS5DISP_DIRECT_DAEMON_STAT_MAX];
+  size_t len = ps5disp_direct_append(pkt, 0, sizeof(pkt),
+                                     DIRECT_OP_DAEMON_STATUS, 0, 0, 0,
+                                     mono_ns() / 1000ull, json, (uint32_t)n);
+  if (len > 0) client_queue_bytes(d, pkt, len, 1);
+}
 
 static void send_usb_record(struct ffs_aio *aio, uint8_t op, uint16_t flags,
                             uint32_t seq, uint32_t aux, uint64_t pts_us,
@@ -138,6 +171,10 @@ static void client_close(struct direct_daemon *d) {
   d->tx_off = 0;
   d->tx_len = 0;
   d->client_rx_len = 0;
+  if (!d->pad_only_mode) {
+    d->cfg.hidraw_forward = 0;
+    ds_hidraw_set_grab(&d->ds, 0);
+  }
 }
 
 static void client_flush_tx(struct direct_daemon *d) {
@@ -227,7 +264,16 @@ static void handle_usb_rx(struct direct_daemon *d, struct ffs_aio *aio,
       d->last_host_info_len = rec_len;
       client_queue_bytes(d, buf + off, rec_len, 1);
     } else if (h.op == DIRECT_OP_PAD_OUTPUT) {
-      client_queue_bytes(d, buf + off, rec_len, 1);
+      if (d->ds.hid_fd >= 0 && d->cfg.hidraw_forward) {
+        struct ps5disp_direct_pad_output po;
+        if (ps5disp_direct_decode_pad_output(buf + off + PS5DISP_DIRECT_HDR_SIZE,
+                                             h.payload_len, &po) == 0) {
+          ds_hidraw_send_output(&d->ds, &po, d->cfg.rumble_en,
+                                d->cfg.lightbar_en, d->cfg.triggers_en);
+        }
+      } else {
+        client_queue_bytes(d, buf + off, rec_len, 1);
+      }
     } else if (h.op == DIRECT_OP_HELLO) {
       d->last_cfg_len = 0;
       send_usb_query_info(aio);
@@ -268,9 +314,25 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
       send_usb_ctrl(aio, DIRECT_OP_PING, h.seq, h.aux, h.pts_us);
     } else if (h.op == DIRECT_OP_PAD_STATE || h.op == DIRECT_OP_PAD_MOTION ||
                h.op == DIRECT_OP_STREAM_CTRL) {
+      if (h.op == DIRECT_OP_STREAM_CTRL) {
+        struct ps5disp_direct_stream_ctrl sc;
+        if (ps5disp_direct_decode_stream_ctrl(pl, h.payload_len, &sc) == 0) {
+          d->pad_only_mode = (sc.action == DIRECT_CTRL_PAD_ONLY) ? 1 : 0;
+        }
+      }
       send_usb_record(aio, h.op, h.flags, h.seq, h.aux, h.pts_us, pl,
                       h.payload_len);
       if (h.op == DIRECT_OP_PAD_STATE) d->tx_pad++;
+    } else if (h.op == DIRECT_OP_DAEMON_CFG) {
+      struct ps5disp_direct_daemon_cfg dc;
+      if (ps5disp_direct_decode_daemon_cfg(pl, h.payload_len, &dc) == 0) {
+        d->cfg = dc;
+        ds_hidraw_set_grab(&d->ds, dc.hidraw_forward && dc.grab_evdev);
+        LOG("daemon cfg: fwd=%u grab=%u rumble=%u light=%u trig=%u gyro=%u",
+            dc.hidraw_forward, dc.grab_evdev, dc.rumble_en,
+            dc.lightbar_en, dc.triggers_en, dc.gyro_en);
+        send_daemon_status(d);
+      }
     }
     off += rec_len;
   }
@@ -304,6 +366,11 @@ static int run_worker(void *ctx, int notify_fd) {
   d.opt = opt;
   d.listen_fd = -1;
   d.client_fd = -1;
+  ds_hidraw_init(&d.ds);
+  d.cfg.rumble_en = 1;
+  d.cfg.lightbar_en = 1;
+  d.cfg.triggers_en = 1;
+  d.cfg.grab_evdev = 1;
   d.tx_ring = malloc(CLIENT_TX_RING_CAP);
   if (!d.tx_ring) {
     LOG("OOM");
@@ -383,7 +450,7 @@ static int run_worker(void *ctx, int notify_fd) {
   uint64_t stat_b0 = 0, stat_f0 = 0, stat_a0 = 0;
 
   while (!g_stop) {
-    struct pollfd pfds[5];
+    struct pollfd pfds[6];
     nfds_t n = 0;
     int idx_ep0 = (int)n;
     pfds[n].fd = ep0;
@@ -418,6 +485,15 @@ static int run_worker(void *ctx, int notify_fd) {
       n++;
     }
 
+    int idx_hid = -1;
+    if (d.ds.hid_fd >= 0) {
+      idx_hid = (int)n;
+      pfds[n].fd = d.ds.hid_fd;
+      pfds[n].events = POLLIN;
+      pfds[n].revents = 0;
+      n++;
+    }
+
     int timeout = (d.tx_off < d.tx_len) ? 0 : 1;
     poll(pfds, n, timeout);
 
@@ -444,6 +520,37 @@ static int run_worker(void *ctx, int notify_fd) {
     }
 
     uint64_t now = mono_ns();
+    if (ds_hidraw_scan(&d.ds, now)) {
+      if (d.cfg.hidraw_forward && d.cfg.grab_evdev) {
+        ds_hidraw_set_grab(&d.ds, 1);
+      }
+      send_daemon_status(&d);
+    }
+
+    if (idx_hid >= 0 && (pfds[idx_hid].revents & (POLLIN | POLLERR | POLLHUP))) {
+      struct ps5disp_direct_pad_state ps;
+      struct ps5disp_direct_pad_motion pm;
+      int has_mot = 0;
+      int rc = ds_hidraw_read_report(&d.ds, &ps, &pm, &has_mot, now);
+      if (rc > 0 && d.cfg.hidraw_forward && rx_armed && ep0_st.enabled) {
+        uint8_t pbuf[PS5DISP_DIRECT_PAD_STATE_SIZE];
+        ps5disp_direct_encode_pad(pbuf, &ps);
+        send_usb_record(&aio, DIRECT_OP_PAD_STATE, 0,
+                        (uint32_t)d.ds.tx_reports, 0, now / 1000ull,
+                        pbuf, sizeof(pbuf));
+        d.tx_pad++;
+        if (has_mot && d.cfg.gyro_en) {
+          uint8_t mbuf[PS5DISP_DIRECT_PAD_MOTION_SIZE];
+          ps5disp_direct_encode_motion(mbuf, &pm);
+          send_usb_record(&aio, DIRECT_OP_PAD_MOTION, 0,
+                          (uint32_t)d.ds.tx_reports, 0, now / 1000ull,
+                          mbuf, sizeof(mbuf));
+        }
+      } else if (rc < 0) {
+        send_daemon_status(&d);
+      }
+    }
+
     if (!ep0_st.enabled && ep0_st.unbound && rebind_tries < 6 &&
         now - last_rebind_ns >= 500000000ull) {
       if (ffs_gadget_rebind_if_empty(g) == 0) {
@@ -474,6 +581,7 @@ static int run_worker(void *ctx, int notify_fd) {
         if (rx_armed) {
           send_usb_query_info(&aio);
         }
+        send_daemon_status(&d);
       }
     }
 
@@ -510,14 +618,18 @@ static int run_worker(void *ctx, int notify_fd) {
     if (now - stat_t0 >= 1000000000ull) {
       double dt = (double)(now - stat_t0) * 1e-9;
       double mbps = (double)(d.rx_bytes - stat_b0) * 8.0 / dt / 1e6;
-      if (mbps > 0.01 || d.rx_frames != stat_f0) {
-        LOG("t=%.1fs rx=%.2f Mbps fps=%.1f audio=%llu drops=%llu errs=%llu cli=%d",
+      if (mbps > 0.01 || d.rx_frames != stat_f0 || d.ds.hid_fd >= 0) {
+        LOG("t=%.1fs rx=%.2f Mbps fps=%.1f audio=%llu drops=%llu errs=%llu cli=%d hid=%d grab=%d hid_tx=%llu",
             dt, mbps, (double)(d.rx_frames - stat_f0) / dt,
             (unsigned long long)(d.rx_audio - stat_a0),
             (unsigned long long)d.drop_pkts,
             (unsigned long long)d.usb_errs,
-            d.client_fd >= 0 ? 1 : 0);
+            d.client_fd >= 0 ? 1 : 0,
+            d.ds.hid_fd >= 0 ? 1 : 0,
+            d.ds.grabbed ? 1 : 0,
+            (unsigned long long)d.ds.tx_reports);
       }
+      send_daemon_status(&d);
       stat_t0 = now;
       stat_b0 = d.rx_bytes;
       stat_f0 = d.rx_frames;
@@ -525,6 +637,7 @@ static int run_worker(void *ctx, int notify_fd) {
     }
   }
 
+  ds_hidraw_close(&d.ds);
   client_close(&d);
   ffs_aio_destroy(&aio);
   close(ep_in);

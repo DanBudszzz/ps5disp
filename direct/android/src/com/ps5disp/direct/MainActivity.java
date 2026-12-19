@@ -12,6 +12,7 @@ import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -65,6 +66,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mSurfaceReady = false;
     private boolean mDaemonConnected = false;
     private boolean mHostInfoReady = false;
+    private boolean mHidrawAvailable = false;
+    private boolean mHidrawGrabbed = false;
+    private boolean mPadOnlyActive = false;
+    private long mHidTxReports = 0;
+    private int mHidBatt = -1;
     private boolean mAutoConnectCanceled = false;
     private int mAutoCountdownSec = -1;
     private String mRefreshLabel = "120 Hz";
@@ -98,6 +104,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private TextView mStartBtn;
     private TextView mStartHint;
     private TextView mTestRumbleBtn;
+    private TextView mPadAdapterBtn;
     private TextView[] mCodecBtns = new TextView[2];
     private TextView[] mResBtns = new TextView[2];
     private final int[] mBitrates = new int[]{40, 60, 70, 85, 100};
@@ -427,15 +434,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         vizLp.bottomMargin = Theme.dp(this, 10);
         left.addView(mPadViz, vizLp);
 
-        // Action row: Test Rumble + Auto-Connect toggle chip
+        // Action row: Test Rumble + Pad Adapter + Auto-Connect toggle chip
         LinearLayout actRow = new LinearLayout(this);
         actRow.setOrientation(LinearLayout.HORIZONTAL);
         actRow.setGravity(Gravity.CENTER_VERTICAL);
 
         mTestRumbleBtn = makeSecondaryButton("Test Rumble");
         mTestRumbleBtn.setOnClickListener(v -> mPad.testRumblePulse());
-        actRow.addView(mTestRumbleBtn, new LinearLayout.LayoutParams(
-                0, Theme.dp(this, 48), 1f));
+        LinearLayout.LayoutParams rmbLp = new LinearLayout.LayoutParams(
+                0, Theme.dp(this, 48), 1f);
+        rmbLp.rightMargin = Theme.dp(this, 8);
+        actRow.addView(mTestRumbleBtn, rmbLp);
+
+        mPadAdapterBtn = makeSecondaryButton("Pad Adapter");
+        mPadAdapterBtn.setOnClickListener(v -> togglePadOnlyAdapter());
+        LinearLayout.LayoutParams paLp = new LinearLayout.LayoutParams(
+                0, Theme.dp(this, 48), 1f);
+        paLp.rightMargin = Theme.dp(this, 8);
+        actRow.addView(mPadAdapterBtn, paLp);
 
         View autoChip = makeToggleChip("Auto-Connect", mAutoConnect, checked -> {
             mAutoConnect = checked;
@@ -451,10 +467,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 refreshStartButtonState();
             }
         });
-        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(
-                0, Theme.dp(this, 48), 1f);
-        autoLp.leftMargin = Theme.dp(this, 10);
-        actRow.addView(autoChip, autoLp);
+        actRow.addView(autoChip, new LinearLayout.LayoutParams(
+                0, Theme.dp(this, 48), 1f));
 
         left.addView(actRow);
 
@@ -554,7 +568,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             mAudioEnable = c; savePrefs();
         }), chipLeftLp());
         togRow1.addView(makeToggleChip("Rumble", mRumbleEnable, c -> {
-            mRumbleEnable = c; mPad.setRumbleEnabled(c); savePrefs(); refreshQuickPanelState();
+            mRumbleEnable = c; mPad.setRumbleEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
         }), chipRightLp());
         right.addView(togRow1);
 
@@ -564,10 +578,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tr2Lp.topMargin = Theme.dp(this, 8);
         togRow2.addView(makeToggleChip("Lightbar Sync", mLightbarEnable, c -> {
-            mLightbarEnable = c; mPad.setLightbarEnabled(c); savePrefs(); refreshQuickPanelState();
+            mLightbarEnable = c; mPad.setLightbarEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
         }), chipLeftLp());
         togRow2.addView(makeToggleChip("Gyro Motion", mGyroEnable, c -> {
-            mGyroEnable = c; mPad.setGyroEnabled(c); savePrefs(); refreshQuickPanelState();
+            mGyroEnable = c; mPad.setGyroEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
         }), chipRightLp());
         right.addView(togRow2, tr2Lp);
 
@@ -1096,14 +1110,53 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mQuickPanelOpen = open;
         mQuickScrim.setVisibility(open ? View.VISIBLE : View.GONE);
         if (mInStream) {
-            mPad.setForwardEnabled(!open);
+            if (open) {
+                DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+                mPad.setForwardEnabled(false);
+            } else {
+                applyInputForwarding(true);
+            }
         }
+    }
+
+    private void applyInputForwarding(boolean active) {
+        if (active && mHidrawAvailable) {
+            mPad.setForwardEnabled(false);
+            DirectBridge.nativeSetDaemonCfg(true, mRumbleEnable, mLightbarEnable, true, mGyroEnable, true);
+        } else if (active) {
+            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+            mPad.setForwardEnabled(true);
+        } else {
+            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+            mPad.setForwardEnabled(false);
+        }
+    }
+
+    private void pushDaemonCfg() {
+        boolean active = (mInStream && !mQuickPanelOpen) || mPadOnlyActive;
+        if (active && mHidrawAvailable) {
+            DirectBridge.nativeSetDaemonCfg(true, mRumbleEnable, mLightbarEnable, true, mGyroEnable, true);
+        }
+    }
+
+    private void togglePadOnlyAdapter() {
+        if (!mDaemonConnected || !mHostInfoReady) return;
+        mPadOnlyActive = !mPadOnlyActive;
+        if (mPadOnlyActive) {
+            DirectBridge.nativeStartPadOnly(mRumbleEnable, mSelectedUserId);
+            applyInputForwarding(true);
+        } else {
+            applyInputForwarding(false);
+            DirectBridge.nativeStopStream();
+        }
+        refreshStartButtonState();
     }
 
     // ---- Mode switching ----
 
     private void enterStreamMode() {
         if (mInStream) return;
+        mPadOnlyActive = false;
         mAutoCountdownSec = -1;
         mHandler.removeCallbacks(mAutoTick);
         mInStream = true;
@@ -1114,7 +1167,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mLauncherScroll.setVisibility(View.GONE);
         mStreamLayer.setVisibility(View.VISIBLE);
         applySystemBars(true);
-        mPad.setForwardEnabled(true);
+        applyInputForwarding(true);
 
         if (mSurfaceReady) {
             DirectBridge.nativeAttachSurface(mSurfaceView.getHolder().getSurface());
@@ -1126,11 +1179,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private void exitStreamMode() {
         mAutoConnectCanceled = true; // prevent immediate re-entry
         mAutoCountdownSec = -1;
+        mPadOnlyActive = false;
         mHandler.removeCallbacks(mAutoTick);
         mInStream = false;
         mQuickPanelOpen = false;
         mQuickScrim.setVisibility(View.GONE);
-        mPad.setForwardEnabled(false);
+        applyInputForwarding(false);
         DirectBridge.nativeStopStream();
         DirectBridge.nativeDetachSurface();
         mStreamLayer.setVisibility(View.GONE);
@@ -1143,12 +1197,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         if (mStartBtn == null) return;
         boolean ready = mDaemonConnected && mHostInfoReady;
         Theme.setEnabledAlpha(mStartBtn, ready);
+        if (mPadAdapterBtn != null) {
+            Theme.setEnabledAlpha(mPadAdapterBtn, ready && mHidrawAvailable);
+            if (mPadOnlyActive) {
+                mPadAdapterBtn.setText("Adapter Active");
+                mPadAdapterBtn.setBackground(Theme.box(Theme.EMERALD_TINT, Theme.SIGNAL_EMERALD,
+                        Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
+                mPadAdapterBtn.setTextColor(Theme.EMERALD_INK);
+            } else {
+                mPadAdapterBtn.setText("Pad Adapter");
+                mPadAdapterBtn.setBackground(Theme.secondaryButtonBg(this));
+                mPadAdapterBtn.setTextColor(Theme.CHALK_INK);
+            }
+        }
         if (!mDaemonConnected) {
             mStartBtn.setText("Start Display");
             mStartHint.setText("Start ps5disp_direct_daemon on the tablet to connect over USB-C.");
         } else if (!mHostInfoReady) {
             mStartBtn.setText("Start Display");
             mStartHint.setText("USB daemon online — waiting for ps5_direct_disp.elf on the PS5.");
+        } else if (mPadOnlyActive) {
+            mStartBtn.setText("Start Display");
+            mStartHint.setText("Pad Adapter active (<0.3 ms HID -> USB-C). Screen can sleep while playing on TV.");
         } else if (mAutoCountdownSec <= 0) {
             mStartBtn.setText("Start Display");
             mStartHint.setText("Back gesture or 3-finger tap opens Quick Panel while streaming.");
@@ -1180,6 +1250,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             long drops = obj.optLong("drops", 0);
             long padTx = obj.optLong("pad_tx", 0);
             JSONObject hi = obj.optJSONObject("host_info");
+            JSONObject ds = obj.optJSONObject("daemon_status");
+            if (ds != null) {
+                boolean hadHid = mHidrawAvailable;
+                mHidrawAvailable = (ds.optInt("hidraw", 0) == 1);
+                mHidrawGrabbed = (ds.optInt("grabbed", 0) == 1);
+                mHidTxReports = ds.optLong("hid_tx", 0);
+                mHidBatt = ds.optInt("batt", -1);
+                mPadOnlyActive = (ds.optInt("pad_only", 0) == 1);
+                if (!hadHid && mHidrawAvailable && mInStream && !mQuickPanelOpen) {
+                    applyInputForwarding(true);
+                }
+            }
 
             mDaemonConnected = conn;
             mHostInfoReady = (hi != null);
@@ -1234,7 +1316,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
             // Top link pill
             if (conn && hi != null) {
-                mTopLinkPill.setText(streaming ? "Streaming Live" : "USB Ready");
+                mTopLinkPill.setText(streaming ? "Streaming Live"
+                        : (mPadOnlyActive ? "Pad Adapter Active" : "USB Ready"));
                 Theme.stylePill(this, mTopLinkPill, Theme.EMERALD_TINT, Theme.SIGNAL_EMERALD, Theme.EMERALD_INK);
             } else if (conn) {
                 mTopLinkPill.setText("Waiting for PS5");
@@ -1246,14 +1329,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
             // HUD + Quick Panel telemetry
             if (mInStream) {
-                int batt = mPad.getBatteryPct();
-                String padStr = mPad.isConnected()
-                        ? (batt >= 0 ? "Pad " + batt + "%" : "Pad ON")
-                        : "No Pad";
+                int batt = mHidBatt >= 0 ? mHidBatt : mPad.getBatteryPct();
+                String padStr = mHidrawAvailable
+                        ? ("HID" + (mHidrawGrabbed ? "*" : "") + " " + (batt >= 0 ? batt + "%" : "ON"))
+                        : (mPad.isConnected() ? (batt >= 0 ? "Pad " + batt + "%" : "Pad ON") : "No Pad");
+                long shownTx = mHidrawAvailable ? mHidTxReports : padTx;
                 String tag = cimpl.contains("low_latency") ? (codec + " LL") : codec;
                 String line = String.format(
                         "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
-                        tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, padTx, drops);
+                        tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, shownTx, drops);
                 mHudView.setText(line);
                 mQpStatsLine.setText(String.format("%s %dx%d · %.1f fps · dec %.2f ms · pace %.1f ms",
                         tag, w, h, fps, decAvg, paceP95));
@@ -1287,10 +1371,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         Theme.setEnabledAlpha(mTestRumbleBtn, hasPad && mPad.hasVibrator());
 
         if (hasPad) {
-            int batt = mPad.getBatteryPct();
+            int batt = mHidBatt >= 0 ? mHidBatt : mPad.getBatteryPct();
             String battStr = batt >= 0 ? (batt + "%") : "--";
             StringBuilder caps = new StringBuilder();
-            if (mPad.hasVibrator()) caps.append("Rumble");
+            if (mHidrawAvailable) caps.append("Direct HID (<0.3 ms)");
+            if (mPad.hasVibrator()) {
+                if (caps.length() > 0) caps.append(" · ");
+                caps.append("Rumble");
+            }
+            if (mHidrawAvailable) caps.append(" · Trig");
             if (mPad.hasLights()) {
                 if (caps.length() > 0) caps.append(" · ");
                 caps.append("Light");
@@ -1299,14 +1388,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 if (caps.length() > 0) caps.append(" · ");
                 caps.append("Touch");
             }
-            if (mPad.hasSensors()) {
-                if (caps.length() > 0) caps.append(" · ");
-                caps.append("Gyro");
-            }
             setStage(mStage3Dot, mStage3Status, mStage3Meta,
                     Theme.SIGNAL_EMERALD, mPad.getName() + " · " + battStr,
-                    mPad.getVidPid() + " · " + (caps.length() > 0 ? caps.toString() : "Gamepad"));
-            mPadVizMeta.setText(mPad.getVidPid() + " · Batt " + battStr);
+                    mHidrawAvailable ? caps.toString()
+                            : (mPad.getVidPid() + " · " + (caps.length() > 0 ? caps.toString() : "Gamepad")));
+            mPadVizMeta.setText((mHidrawAvailable ? "Direct HID · " : "") +
+                    mPad.getVidPid() + " · Batt " + battStr);
         } else {
             setStage(mStage3Dot, mStage3Status, mStage3Meta,
                     Theme.NIGHT_AMBER, "No controller paired", "Pair DualSense via Bluetooth or USB");
@@ -1345,6 +1432,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             return true;
         }
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        // Prevent DualSense touchpad from ever triggering Android mouse pointer/click while streaming.
+        if (mInStream && !mQuickPanelOpen && ev != null) {
+            int src = ev.getSource();
+            boolean isTouchscreen = (src & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN;
+            boolean isPadPtr = (src & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+                    || (src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+            if (!isTouchscreen && isPadPtr) {
+                if (!mHidrawAvailable && mPad != null) mPad.handleMotionEvent(ev);
+                return true;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     // ---- SurfaceHolder.Callback ----

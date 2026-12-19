@@ -224,6 +224,7 @@ struct direct_ctx {
   uint8_t last_heavy;
   uint8_t last_light;
   uint8_t last_r, last_g, last_b;
+  uint8_t last_triggers[24];
   uint64_t last_out_poll_ns;
   uint64_t last_out_send_ns;
   uint64_t usb_errors;
@@ -312,10 +313,22 @@ static void send_host_info(struct direct_ctx *c) {
 
 static void close_pad(struct direct_ctx *c) {
   if (c->pad) {
+    if (!c->detached) {
+      struct ps5disp_direct_pad_output po;
+      memset(&po, 0, sizeof(po));
+      po.flags = 1;
+      po.triggers[1] = 0x05;  /* L2 off */
+      po.triggers[12] = 0x05; /* R2 off */
+      uint8_t obuf[PS5DISP_DIRECT_PAD_OUTPUT_SIZE];
+      ps5disp_direct_encode_pad_output(obuf, &po);
+      send_pkt_blocking(c, DIRECT_OP_PAD_OUTPUT, 0, 0, 0, mono_ns() / 1000ull,
+                        obuf, sizeof(obuf), 0);
+    }
     ps_pad_close(c->pad);
     c->pad = NULL;
     c->last_touch_count = 0;
     c->last_out_valid = 0;
+    memset(c->last_triggers, 0, sizeof(c->last_triggers));
     LOG("pad closed");
   }
 }
@@ -663,17 +676,18 @@ static void poll_pad_output(struct direct_ctx *c, uint64_t now_ns) {
                 out.motors[1] != c->last_light ||
                 out.color[0] != c->last_r ||
                 out.color[1] != c->last_g ||
-                out.color[2] != c->last_b;
+                out.color[2] != c->last_b ||
+                memcmp(out.triggers, c->last_triggers, 24) != 0;
   if (changed || (now_ns - c->last_out_send_ns >= 2000000000ull)) {
     struct ps5disp_direct_pad_output po;
+    memset(&po, 0, sizeof(po));
     po.motor_heavy = out.motors[0];
     po.motor_light = out.motors[1];
     po.color_r = out.color[0];
     po.color_g = out.color[1];
     po.color_b = out.color[2];
     po.flags = 1;
-    po.reserved[0] = 0;
-    po.reserved[1] = 0;
+    memcpy(po.triggers, out.triggers, 24);
     uint8_t obuf[PS5DISP_DIRECT_PAD_OUTPUT_SIZE];
     ps5disp_direct_encode_pad_output(obuf, &po);
     if (send_pkt_blocking(c, DIRECT_OP_PAD_OUTPUT, 0, 0, 0, now_ns / 1000ull,
@@ -684,6 +698,7 @@ static void poll_pad_output(struct direct_ctx *c, uint64_t now_ns) {
       c->last_r = out.color[0];
       c->last_g = out.color[1];
       c->last_b = out.color[2];
+      memcpy(c->last_triggers, out.triggers, 24);
       c->last_out_send_ns = now_ns;
     }
   }
@@ -808,6 +823,13 @@ int main(int argc, char **argv) {
         } else if (sc.action == DIRECT_CTRL_REOPEN_PAD) {
           open_pad_for_user(&ctx, sc.user_id);
           ctx.need_host_info = 1;
+        } else if (sc.action == DIRECT_CTRL_PAD_ONLY) {
+          close_capture(&ctx);
+          ctx.want_pad = 1;
+          ctx.want_rumble = (sc.flags & DIRECT_CTRL_FLAG_RUMBLE) ? 1 : 0;
+          open_pad_for_user(&ctx, sc.user_id);
+          ctx.need_host_info = 1;
+          LOG("mode=PAD_ONLY pad=%d user=0x%x", ctx.pad ? 1 : 0, ctx.user_id);
         }
       }
 
