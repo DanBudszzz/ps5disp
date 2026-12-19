@@ -27,8 +27,8 @@ Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS
           front USB-C, USB 2.0 High-Speed (~280–340 Mbps bulk ceiling)
 ```
 
-- **Path A (primary, implemented in Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF.
-- **Path B (future upgrade only if needed):** `Avcap2` Annex-B HEVC + PCM → FunctionFS → native Android `MediaCodec` (`KEY_LOW_LATENCY=1`), only if physical profiling shows Sunshine/Moonlight is the barrier to <20 ms glass-to-glass.
+- **Path A (primary full-featured bridge, Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight/Artemis on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF, including DualSense/gamepad input forwarding.
+- **Path B (experimental zero-Sunshine direct display, `direct/`):** `ps5_direct_disp.elf` streams raw `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `INT16` PCM over a 28-byte `"PS5V"` wire protocol directly across `ugen` async bulk → FunctionFS AIO → `127.0.0.1:47950` → zero-Gradle `Ps5DispDirect.apk` (`AMediaCodec` `KEY_LOW_LATENCY=1` + Qualcomm vendor flags + `AAudio` exclusive low-latency + `120 Hz` `SurfaceView`). Completely removes Sunshine, ENet, FEC, RTSP, Opus, and UDP/TCP multiplexing.
 
 ---
 
@@ -96,7 +96,23 @@ Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2
 | 2. `Avcap2` TV-less cold boot check (`klog` `:3232`) | HDMI unplugged: `video out mode 0x10 → OpenVideo rc=0 → Start rc=0 → grid=aligned`, **no `rc=0x81950009`** (`1440p`/`4K` returns `rc=0x81950008` without a 1440p/4K sink, so an EDID dummy plug is only needed for native 1440p/4K while TV-less) | TV-less capture | **PASS (1080p60 HEVC; dummy plug only for 1440p/4K)** |
 | 3. Rung 2 live mux + `ProsperoSunshine v0.9.4` + Moonlight `v12.2` / Artemis `v20.2.6` | **4 OUT + 4 IN** slots (2 reserved for `CTRL`/`RT`, `1024 pkts / 1.5 MiB` VIDEO ring); Wi-Fi-OFF `127.0.0.1` streaming verified on Moonlight (`54–61.6 Mbps H.264`, `1–2 ms` RTT) and **Artemis** (`HEVC 1080p60`, `83.8 Mbps` cap, `1–2 ms` net RTT / `1 ms` var, `20.7 ms` host, `9.83 ms` decode, `pads=1`, `0` steady-state recoveries); helper UI at [scripts/ps5_control_ui.py](scripts/ps5_control_ui.py) | live Wi-Fi-OFF stream | **PASS (real PS5)** |
 | 4. Electrical UDC disconnect/rebind recovery | Auto-rebound `a600000.dwc3` & re-handshook in **`1,249 ms`**, `/serverinfo` HTTP `200 OK`, post-recovery `50/50` RTT (`p50=611 µs`, `p95=1,247 µs`), `frame_errors=0`, `usb_errors=0` | <2 s auto-recovery | **PASS (UDC unbind/rebind; cable pull optional)** |
-| 5. Latency breakdown & Path A verdict | Artemis overlay: **`1–2 ms` USB-C (`4%`)**, `20.7 ms` PS5 `Avcap2` host (`65%`), `9.83 ms` Snapdragon 7s Gen 2 decode (`31%`) — Path A confirmed winner | Path A vs B verdict | **Path A confirmed (240 fps optical optional)** |
+| 5. Latency breakdown & Path A verdict | Artemis overlay: **`1–2 ms` USB-C (`4%`)**, `20.7 ms` PS5 `Avcap2` host (`65%`), `9.83 ms` Snapdragon 7s Gen 2 decode (`31%`) | Path A baseline | **PASS (Path A)** |
+| 6. Path B (`ps5disp-direct`) live end-to-end A/B (`direct/`) | `HEVC 1920x1080@60` (`80 Mbps` cap, `3.50–4.78 Mbps` on idle PS5 menu) + raw 48 kHz stereo PCM (`AAudio` `burst=192`, `EXCLUSIVE`, `LOW_LATENCY`, `266 cb/s`); 10 s steady state at `120 Hz`: **`59.93 fps`**, **`dec=6.59 ms avg` (`5.91–7.29`) / `8.58 ms p95` (`7.71–10.03`)**, `usb_rtt` median **`1.39 ms`** (`1.00–4.23`, `0.87–1.16` in first run), **`0` steady-state drops** (`10` startup pre-IDR), **`0` USB errors** on both ends | Beat Path A decode & remove Sunshine overhead | **PASS (`-3.24 ms` / `-33%` decode)** |
+
+### Path A vs Path B measured A/B comparison (same PS5 `192.168.1.10` ↔ Redmi Pad Pro `2405CRPFDG`)
+
+| Metric | Path A (`ProsperoSunshine` + `ps5_usb_mux` + Artemis) | Path B (`ps5disp-direct`, zero-Sunshine) | Delta |
+|---|---|---|---|
+| Transport stack | Sunshine + ENet + FEC + RTSP + Opus + 4-lane mux | Raw `"PS5V"` (28 B hdr) + FunctionFS AIO + `127.0.0.1:47950` | Zero middleware |
+| Video codec / res | HEVC `1920x1080@60` (`83.8 Mbps` cap) | HEVC `1920x1080@60` (`80 Mbps` cap; `3.50–4.78 Mbps` idle menu) | Parity |
+| Audio | Opus over UDP `48000` | Raw 48 kHz stereo `INT16` PCM → `AAudio` (`burst=192`, `EXCLUSIVE`) | Zero Opus latency |
+| Measured `dec_avg_ms` | `9.83 ms` | **`6.59 ms`** (`5.91–7.29 ms` over 10 s) | **`-3.24 ms` (`-33%`)** |
+| Measured `dec_p95_ms` | N/A (avg only in overlay) | **`8.58 ms`** (`7.71–10.03 ms` over 10 s) | Below Path A avg |
+| USB / transport RTT | `1–2 ms` (`1 ms` var) | **`1.39 ms`** median (`1.00–4.23 ms`; `0.87–1.16 ms` first run) | Parity / tighter |
+| Steady-state drops / USB errors | `0` recoveries | `0` steady-state drops (`10` startup pre-IDR), `0` USB errors | Parity |
+| Controller forwarding | **Yes** (`pads=1`, tablet-attached gamepad) | Not yet (pair DualSense directly to PS5) | Path A advantage |
+
+> **Honest note:** Path B eliminates **3.24 ms** of decode latency plus all Sunshine/ENet/Opus overhead and runs cleanly at `120 Hz` on the Redmi Pad Pro, though its `3.50–4.78 Mbps` sample above reflects the static PS5 home menu (an active 3D game scene and 240 fps optical glass-to-glass capture remain optional follow-ups). Keep `/data/prosperosunshine/control_lan` deleted on untrusted LANs when returning to Path A.
 
 > **Real-PS5 fixes applied in this series:**
 > 1. **FreeBSD `config_index` vs `bConfigurationValue`** (`ps5/ps5_usb.h/.c`): `USB_GET_CONFIG`/`USB_SET_CONFIG` take 0-based `config_index`, not `bConfigurationValue`; fixed and `data_fd` opened after config switch.
