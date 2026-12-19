@@ -38,10 +38,11 @@ echo "[2/6] Linking manifest with aapt2..."
   -o "$BUILD/Ps5DispDirect.unsigned.apk"
 
 echo "[3/6] Compiling Java sources..."
+mapfile -t JAVA_FILES < <(find "$DIR/src" -name '*.java')
 "$JAVAC" -source 11 -target 11 \
   -cp "$PLATFORM_JAR" \
   -d "$BUILD/classes" \
-  "$DIR/src/com/ps5disp/direct/MainActivity.java"
+  "${JAVA_FILES[@]}"
 
 echo "[4/6] Dexing bytecode with d8..."
 mapfile -t CLASS_FILES < <(find "$BUILD/classes" -name '*.class')

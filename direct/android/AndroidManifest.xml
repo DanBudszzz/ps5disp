@@ -11,6 +11,7 @@
         android:label="PS5 Direct"
         android:extractNativeLibs="true"
         android:hardwareAccelerated="true"
+        android:enableOnBackInvokedCallback="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
         <activity
             android:name=".MainActivity"

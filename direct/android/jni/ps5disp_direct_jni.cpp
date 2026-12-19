@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,9 +42,9 @@ static uint64_t mono_us() {
 
 /* Lock-free SPSC ring buffer for 48 kHz stereo INT16 PCM (4 bytes/frame). */
 struct PcmRing {
-  static constexpr uint32_t kCapFrames = 8192; /* ~170 ms max storage */
+  static constexpr uint32_t kCapFrames = 8192;
   static constexpr uint32_t kCapMask = kCapFrames - 1;
-  static constexpr uint32_t kMaxBufferedFrames = 1200; /* cap at 25 ms */
+  static constexpr uint32_t kMaxBufferedFrames = 1200; /* 25 ms cap */
 
   int16_t buf[kCapFrames * 2];
   std::atomic<uint32_t> write_idx{0};
@@ -97,19 +96,23 @@ struct PcmRing {
 };
 
 struct DirectState {
+  JavaVM *jvm = nullptr;
+  jclass bridge_cls = nullptr;
+  jmethodID mid_pad_output = nullptr;
+
   std::atomic<bool> running{false};
   std::atomic<bool> connected{false};
-  std::atomic<bool> keyframe_req{false};
+  std::atomic<bool> streaming{false};
   std::atomic<int> sock_fd{-1};
+  std::mutex tx_mu;
 
-  ANativeWindow *window = nullptr;
   std::string host = "127.0.0.1";
   int port = static_cast<int>(PS5DISP_DIRECT_TCP_PORT);
-
   std::thread net_thread;
 
-  /* Decoder lifecycle protected by codec_mu */
+  /* Surface + Decoder lifecycle protected by codec_mu */
   std::mutex codec_mu;
+  ANativeWindow *window = nullptr;
   AMediaCodec *codec = nullptr;
   std::thread out_thread;
   std::atomic<bool> out_stop{false};
@@ -123,27 +126,33 @@ struct DirectState {
   std::atomic<uint64_t> last_kf_req_us{0};
 
   /* Audio */
+  std::mutex audio_mu;
   PcmRing pcm_ring;
   AAudioStream *audio_stream = nullptr;
   uint32_t audio_sr = 0;
   uint32_t audio_ch = 0;
   std::atomic<uint64_t> audio_cbs{0};
 
-  /* Stats */
+  /* Stats & Host Info */
   std::atomic<uint64_t> bytes_rx{0};
   std::atomic<uint64_t> frames_rendered{0};
   std::atomic<uint64_t> drops{0};
+  std::atomic<uint64_t> pad_tx{0};
   std::atomic<uint64_t> last_rtt_us{0};
+  std::atomic<uint32_t> seq_ctrl{0};
+  std::atomic<uint32_t> seq_pad{0};
 
-  std::mutex dec_mu;
+  std::mutex stat_mu;
+  double last_fps = 0.0;
+  double last_mbps = 0.0;
+  double last_dec_avg = 0.0;
+  double last_dec_p95 = 0.0;
+  std::string host_info_json = "null";
   std::vector<uint32_t> dec_samples_us;
-
-  std::mutex hud_mu;
-  std::string hud_text = "PS5 Direct: starting...";
 
   void record_dec_us(uint32_t us) {
     if (us > 500000u) return;
-    std::lock_guard<std::mutex> lk(dec_mu);
+    std::lock_guard<std::mutex> lk(stat_mu);
     if (dec_samples_us.size() >= 256) dec_samples_us.erase(dec_samples_us.begin());
     dec_samples_us.push_back(us);
   }
@@ -151,7 +160,7 @@ struct DirectState {
   void compute_dec_stats(double *avg_ms, double *p95_ms) {
     std::vector<uint32_t> snap;
     {
-      std::lock_guard<std::mutex> lk(dec_mu);
+      std::lock_guard<std::mutex> lk(stat_mu);
       snap.swap(dec_samples_us);
     }
     if (snap.empty()) {
@@ -169,8 +178,40 @@ struct DirectState {
   }
 };
 
-static std::mutex g_state_mu;
-static DirectState *g_state = nullptr;
+static std::mutex g_mu;
+static DirectState *g_st = nullptr;
+
+static bool send_record_locked(DirectState *st, uint8_t op, uint16_t flags,
+                               uint32_t seq, uint32_t aux, uint64_t pts_us,
+                               const void *payload, uint32_t payload_len) {
+  int fd = st->sock_fd.load(std::memory_order_acquire);
+  if (fd < 0) return false;
+  uint8_t buf[PS5DISP_DIRECT_HDR_SIZE + 128];
+  if (payload_len > 128) return false;
+  size_t n = ps5disp_direct_append(buf, 0, sizeof(buf), op, flags, seq, aux,
+                                   pts_us, payload, payload_len);
+  if (n == 0) return false;
+  std::lock_guard<std::mutex> lk(st->tx_mu);
+  size_t sent = 0;
+  while (sent < n) {
+    ssize_t r = send(fd, buf + sent, n - sent, MSG_NOSIGNAL);
+    if (r <= 0) {
+      if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+      return false;
+    }
+    sent += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+static void send_stream_ctrl(DirectState *st,
+                             const struct ps5disp_direct_stream_ctrl &sc) {
+  uint8_t sbuf[PS5DISP_DIRECT_STREAM_CTRL_SIZE];
+  ps5disp_direct_encode_stream_ctrl(sbuf, &sc);
+  send_record_locked(st, DIRECT_OP_STREAM_CTRL, 0,
+                     st->seq_ctrl.fetch_add(1, std::memory_order_relaxed) + 1,
+                     0, mono_us(), sbuf, sizeof(sbuf));
+}
 
 static aaudio_data_callback_result_t on_audio_data(AAudioStream * /*stream*/,
                                                    void *user_data,
@@ -185,6 +226,7 @@ static aaudio_data_callback_result_t on_audio_data(AAudioStream * /*stream*/,
 }
 
 static void close_audio(DirectState *st) {
+  std::lock_guard<std::mutex> lk(st->audio_mu);
   if (st->audio_stream) {
     AAudioStream_requestStop(st->audio_stream);
     AAudioStream_close(st->audio_stream);
@@ -192,14 +234,19 @@ static void close_audio(DirectState *st) {
     st->audio_sr = 0;
     st->audio_ch = 0;
   }
+  st->pcm_ring.reset();
 }
 
 static void ensure_audio(DirectState *st, uint32_t sr, uint32_t ch) {
   if (sr == 0) sr = 48000;
   if (ch == 0) ch = 2;
+  std::lock_guard<std::mutex> lk(st->audio_mu);
   if (st->audio_stream && st->audio_sr == sr && st->audio_ch == ch) return;
-  close_audio(st);
-
+  if (st->audio_stream) {
+    AAudioStream_requestStop(st->audio_stream);
+    AAudioStream_close(st->audio_stream);
+    st->audio_stream = nullptr;
+  }
   AAudioStreamBuilder *b = nullptr;
   if (AAudio_createStreamBuilder(&b) != AAUDIO_OK || !b) return;
   AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
@@ -219,9 +266,7 @@ static void ensure_audio(DirectState *st, uint32_t sr, uint32_t ch) {
   }
   int32_t bpc = AAudioStream_getFramesPerBurst(stream);
   if (bpc > 0) AAudioStream_setBufferSizeInFrames(stream, bpc * 2);
-  rc = AAudioStream_requestStart(stream);
-  if (rc != AAUDIO_OK) {
-    LOGW("AAudio start failed rc=%d", rc);
+  if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
     AAudioStream_close(stream);
     return;
   }
@@ -233,7 +278,6 @@ static void ensure_audio(DirectState *st, uint32_t sr, uint32_t ch) {
        AAudioStream_getPerformanceMode(stream));
 }
 
-/* Split Annex-B H.264 CSD into SPS (NAL 7) and PPS (NAL 8). */
 static void split_avc_csd(const uint8_t *csd, size_t len,
                           std::vector<uint8_t> &sps,
                           std::vector<uint8_t> &pps) {
@@ -245,8 +289,8 @@ static void split_avc_csd(const uint8_t *csd, size_t len,
   while (i + 3 < len) {
     size_t sc = 0;
     if (csd[i] == 0 && csd[i + 1] == 0 && csd[i + 2] == 1) sc = 3;
-    else if (i + 4 < len && csd[i] == 0 && csd[i + 1] == 0 && csd[i + 2] == 0 &&
-             csd[i + 3] == 1) sc = 4;
+    else if (i + 4 < len && csd[i] == 0 && csd[i + 1] == 0 &&
+             csd[i + 2] == 0 && csd[i + 3] == 1) sc = 4;
     if (sc > 0) {
       if (!nals.empty()) nals.back().end = i;
       size_t ns = i + sc;
@@ -276,6 +320,9 @@ static void stop_decoder_locked(DirectState *st) {
     AMediaCodec_stop(c);
     AMediaCodec_delete(c);
   }
+  st->cfg_csd.clear();
+  st->cfg_w = 0;
+  st->cfg_h = 0;
 }
 
 static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
@@ -304,8 +351,6 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
         LOGI("output format changed: %dx%d", w, h);
         AMediaFormat_delete(fmt);
       }
-    } else if (idx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-      continue;
     }
   }
   LOGI("decoder output thread exited gen=%u", gen);
@@ -363,10 +408,8 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
     AMediaCodec_delete(codec);
     return false;
   }
-
-  media_status_t st_start = AMediaCodec_start(codec);
-  if (st_start != AMEDIA_OK) {
-    LOGE("AMediaCodec_start failed status=%d", st_start);
+  if (AMediaCodec_start(codec) != AMEDIA_OK) {
+    LOGE("AMediaCodec_start failed");
     AMediaCodec_delete(codec);
     return false;
   }
@@ -381,52 +424,39 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
   st->out_stop.store(false, std::memory_order_release);
   uint32_t gen = st->codec_gen.load(std::memory_order_relaxed);
   st->out_thread = std::thread(decoder_output_loop, st, codec, gen);
-  LOGI("AMediaCodec live: %s %ux%u@%u csd=%zuB (low-latency + QTI vendor)",
-       mime, w, h, st->cfg_fps, csd.size());
+  LOGI("AMediaCodec live: %s %ux%u@%u csd=%zuB", mime, w, h, st->cfg_fps,
+       csd.size());
   return true;
 }
 
-static bool send_ctrl(int fd, uint8_t op, uint32_t seq, uint32_t aux,
-                      uint64_t pts_us) {
-  if (fd < 0) return false;
-  uint8_t buf[PS5DISP_DIRECT_HDR_SIZE];
-  size_t n = ps5disp_direct_append(buf, 0, sizeof(buf), op, 0, seq, aux, pts_us,
-                                   nullptr, 0);
-  if (n == 0) return false;
-  return send(fd, buf, n, MSG_NOSIGNAL) == static_cast<ssize_t>(n);
-}
-
-static void submit_au(DirectState *st, int fd, const uint8_t *au, size_t len,
+static void submit_au(DirectState *st, const uint8_t *au, size_t len,
                       bool is_key) {
   if (len == 0) return;
+  if (!st->streaming.load(std::memory_order_acquire)) return;
   if (st->awaiting_keyframe.load(std::memory_order_acquire) && !is_key) {
     st->drops.fetch_add(1, std::memory_order_relaxed);
     uint64_t now = mono_us();
     uint64_t prev = st->last_kf_req_us.load(std::memory_order_relaxed);
     if (now - prev >= 500000ull) {
       st->last_kf_req_us.store(now, std::memory_order_relaxed);
-      send_ctrl(fd, DIRECT_OP_KEYFRAME_REQ, 0, 1, now);
+      send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 1, now, nullptr, 0);
     }
     return;
   }
 
   std::lock_guard<std::mutex> lk(st->codec_mu);
-  if (!st->codec) {
-    st->drops.fetch_add(1, std::memory_order_relaxed);
-    return;
-  }
+  if (!st->codec) return;
   ssize_t in_idx = AMediaCodec_dequeueInputBuffer(st->codec, 10000);
   if (in_idx < 0) {
     st->drops.fetch_add(1, std::memory_order_relaxed);
     st->awaiting_keyframe.store(true, std::memory_order_release);
-    send_ctrl(fd, DIRECT_OP_KEYFRAME_REQ, 0, 2, mono_us());
+    send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 2, mono_us(), nullptr, 0);
     return;
   }
   size_t cap = 0;
   uint8_t *dst = AMediaCodec_getInputBuffer(st->codec,
                                             static_cast<size_t>(in_idx), &cap);
   if (!dst || len > cap) {
-    LOGW("AU too large (%zu > %zu)", len, cap);
     AMediaCodec_queueInputBuffer(st->codec, static_cast<size_t>(in_idx), 0, 0,
                                  0, 0);
     st->drops.fetch_add(1, std::memory_order_relaxed);
@@ -434,9 +464,9 @@ static void submit_au(DirectState *st, int fd, const uint8_t *au, size_t len,
   }
   std::memcpy(dst, au, len);
   uint32_t flags = is_key ? AMEDIACODEC_BUFFER_FLAG_KEY_FRAME : 0;
-  media_status_t rc = AMediaCodec_queueInputBuffer(
-      st->codec, static_cast<size_t>(in_idx), 0, len, mono_us(), flags);
-  if (rc == AMEDIA_OK && is_key) {
+  if (AMediaCodec_queueInputBuffer(st->codec, static_cast<size_t>(in_idx), 0,
+                                   len, mono_us(), flags) == AMEDIA_OK &&
+      is_key) {
     st->awaiting_keyframe.store(false, std::memory_order_release);
   }
 }
@@ -446,7 +476,7 @@ static int connect_loopback(const std::string &host, int port) {
   if (fd < 0) return -1;
   int one = 1;
   int rcvbuf = 4 * 1024 * 1024;
-  int sndbuf = 256 * 1024;
+  int sndbuf = 512 * 1024;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
   setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
@@ -471,7 +501,7 @@ static int connect_loopback(const std::string &host, int port) {
 }
 
 static size_t find_magic(const uint8_t *buf, size_t len) {
-  const uint8_t m[4] = {0x56, 0x35, 0x53, 0x50}; /* LE "PS5V" */
+  const uint8_t m[4] = {0x56, 0x35, 0x53, 0x50};
   for (size_t i = 0; i + 4 <= len; ++i) {
     if (std::memcmp(buf + i, m, 4) == 0) return i;
   }
@@ -479,6 +509,13 @@ static size_t find_magic(const uint8_t *buf, size_t len) {
 }
 
 static void net_loop(DirectState *st) {
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (st->jvm &&
+      st->jvm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+    attached = true;
+  }
+
   std::vector<uint8_t> rx(256 * 1024);
   size_t rx_len = 0;
   std::vector<uint8_t> au(2 * 1024 * 1024);
@@ -497,11 +534,6 @@ static void net_loop(DirectState *st) {
     int fd = connect_loopback(st->host, st->port);
     if (fd < 0) {
       st->connected.store(false, std::memory_order_release);
-      {
-        std::lock_guard<std::mutex> lk(st->hud_mu);
-        st->hud_text = "PS5 Direct: connecting to " + st->host + ":" +
-                       std::to_string(st->port) + "...";
-      }
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
       continue;
     }
@@ -511,34 +543,29 @@ static void net_loop(DirectState *st) {
     rx_len = 0;
     au_active = false;
     au_len = 0;
-    st->awaiting_keyframe.store(true, std::memory_order_release);
-    send_ctrl(fd, DIRECT_OP_KEYFRAME_REQ, 0, 1, mono_us());
     last_ping_us = 0;
     LOGI("connected to %s:%d", st->host.c_str(), st->port);
+
+    struct ps5disp_direct_stream_ctrl q;
+    std::memset(&q, 0, sizeof(q));
+    q.action = DIRECT_CTRL_QUERY_INFO;
+    send_stream_ctrl(st, q);
 
     while (st->running.load(std::memory_order_acquire)) {
       uint64_t now = mono_us();
       if (now - last_ping_us >= 500000ull) {
         last_ping_us = now;
-        send_ctrl(fd, DIRECT_OP_PING, ++ping_seq, 0, now);
-      }
-      if (st->keyframe_req.exchange(false, std::memory_order_acq_rel)) {
-        st->awaiting_keyframe.store(true, std::memory_order_release);
-        send_ctrl(fd, DIRECT_OP_KEYFRAME_REQ, 0, 3, now);
+        send_record_locked(st, DIRECT_OP_PING, 0, ++ping_seq, 0, now, nullptr, 0);
       }
 
-      if (rx_len == rx.size()) {
-        rx.resize(rx.size() * 2);
-      }
+      if (rx_len == rx.size()) rx.resize(rx.size() * 2);
       ssize_t n = recv(fd, rx.data() + rx_len, rx.size() - rx_len, 0);
       if (n == 0) {
         LOGW("daemon closed connection");
         break;
       }
       if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-          /* fall through to stats tick */
-        } else {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
           LOGW("recv error: %s", strerror(errno));
           break;
         }
@@ -560,25 +587,48 @@ static void net_loop(DirectState *st) {
         if (off + rec_len > rx_len) break;
         const uint8_t *payload = rx.data() + off + PS5DISP_DIRECT_HDR_SIZE;
 
-        if (h.op == DIRECT_OP_CONFIG) {
-          bool is_hevc = (h.flags & DIRECT_CFG_HEVC) != 0;
-          uint32_t w = (h.aux >> 16) & 0xffffu;
-          uint32_t ht = h.aux & 0xffffu;
-          uint32_t fps = static_cast<uint32_t>((h.pts_us >> 32) & 0xffffu);
-          std::vector<uint8_t> csd(payload, payload + h.payload_len);
-          configure_decoder(st, is_hevc, w, ht, fps, csd);
+        if (h.op == DIRECT_OP_HOST_INFO) {
+          std::string js(reinterpret_cast<const char *>(payload), h.payload_len);
+          {
+            std::lock_guard<std::mutex> lk(st->stat_mu);
+            st->host_info_json = js;
+          }
+          LOGI("host_info: %s", js.c_str());
+        } else if (h.op == DIRECT_OP_PAD_OUTPUT) {
+          struct ps5disp_direct_pad_output po;
+          if (ps5disp_direct_decode_pad_output(payload, h.payload_len, &po) == 0 &&
+              attached && env && st->bridge_cls && st->mid_pad_output) {
+            env->CallStaticVoidMethod(
+                st->bridge_cls, st->mid_pad_output,
+                static_cast<jint>(po.motor_heavy),
+                static_cast<jint>(po.motor_light),
+                static_cast<jint>(po.color_r),
+                static_cast<jint>(po.color_g),
+                static_cast<jint>(po.color_b));
+            if (env->ExceptionCheck()) env->ExceptionClear();
+          }
+        } else if (h.op == DIRECT_OP_CONFIG) {
+          if (st->streaming.load(std::memory_order_acquire)) {
+            bool is_hevc = (h.flags & DIRECT_CFG_HEVC) != 0;
+            uint32_t w = (h.aux >> 16) & 0xffffu;
+            uint32_t ht = h.aux & 0xffffu;
+            uint32_t fps = static_cast<uint32_t>((h.pts_us >> 32) & 0xffffu);
+            std::vector<uint8_t> csd(payload, payload + h.payload_len);
+            configure_decoder(st, is_hevc, w, ht, fps, csd);
+          }
         } else if (h.op == DIRECT_OP_VIDEO_AU) {
           bool first = (h.flags & DIRECT_VFLAG_FIRST_CHUNK) != 0;
           bool last = (h.flags & DIRECT_VFLAG_LAST_CHUNK) != 0;
           bool is_key = (h.flags & DIRECT_VFLAG_KEYFRAME) != 0;
           if (first) {
-            if (au_active) st->drops.fetch_add(1, std::memory_order_relaxed);
+            if (au_active && st->streaming.load(std::memory_order_relaxed)) {
+              st->drops.fetch_add(1, std::memory_order_relaxed);
+            }
             au_active = true;
             au_len = 0;
             au_seq = h.seq;
             au_key = is_key;
           } else if (!au_active || h.seq != au_seq) {
-            if (au_active) st->drops.fetch_add(1, std::memory_order_relaxed);
             au_active = false;
             au_len = 0;
             off += rec_len;
@@ -590,21 +640,22 @@ static void net_loop(DirectState *st) {
           } else {
             au_active = false;
             au_len = 0;
-            st->drops.fetch_add(1, std::memory_order_relaxed);
           }
           if (au_active && last) {
-            submit_au(st, fd, au.data(), au_len, au_key || is_key);
+            submit_au(st, au.data(), au_len, au_key || is_key);
             au_active = false;
             au_len = 0;
           }
         } else if (h.op == DIRECT_OP_AUDIO_PCM) {
-          uint32_t sr = (h.aux >> 16) & 0xffffu;
-          uint32_t ch = h.aux & 0xffffu;
-          if (ch == 0) ch = 2;
-          ensure_audio(st, sr ? sr : 48000, ch);
-          uint32_t frames = h.payload_len / (ch * sizeof(int16_t));
-          if (ch == 2 && frames > 0) {
-            st->pcm_ring.push(reinterpret_cast<const int16_t *>(payload), frames);
+          if (st->streaming.load(std::memory_order_acquire)) {
+            uint32_t sr = (h.aux >> 16) & 0xffffu;
+            uint32_t ch = h.aux & 0xffffu;
+            if (ch == 0) ch = 2;
+            ensure_audio(st, sr ? sr : 48000, ch);
+            uint32_t frames = h.payload_len / (ch * sizeof(int16_t));
+            if (ch == 2 && frames > 0) {
+              st->pcm_ring.push(reinterpret_cast<const int16_t *>(payload), frames);
+            }
           }
         } else if (h.op == DIRECT_OP_PONG) {
           uint64_t t_now = mono_us();
@@ -630,24 +681,24 @@ static void net_loop(DirectState *st) {
         double fps = static_cast<double>(f - stat_f0) / dt;
         double dec_avg = 0.0, dec_p95 = 0.0;
         st->compute_dec_stats(&dec_avg, &dec_p95);
-        double rtt_ms = static_cast<double>(
-                            st->last_rtt_us.load(std::memory_order_relaxed)) *
-                        1e-3;
-        uint64_t acb = st->audio_cbs.load(std::memory_order_relaxed);
-        uint64_t drp = st->drops.load(std::memory_order_relaxed);
-        const char *cname = st->cfg_hevc ? "HEVC" : "H264";
-        char line[256];
-        std::snprintf(
-            line, sizeof(line),
-            "%s %ux%u | %.1f fps | %.2f Mbps | dec=%.2f/%.2f ms (avg/p95) | "
-            "usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu",
-            cname, st->cfg_w, st->cfg_h, fps, mbps, dec_avg, dec_p95, rtt_ms,
-            static_cast<unsigned long long>(acb),
-            static_cast<unsigned long long>(drp));
-        LOGI("%s", line);
         {
-          std::lock_guard<std::mutex> lk(st->hud_mu);
-          st->hud_text = line;
+          std::lock_guard<std::mutex> lk(st->stat_mu);
+          st->last_fps = fps;
+          st->last_mbps = mbps;
+          st->last_dec_avg = dec_avg;
+          st->last_dec_p95 = dec_p95;
+        }
+        if (st->streaming.load(std::memory_order_relaxed)) {
+          double rtt_ms = static_cast<double>(
+                              st->last_rtt_us.load(std::memory_order_relaxed)) *
+                          1e-3;
+          LOGI("%s %ux%u | %.1f fps | %.2f Mbps | dec=%.2f/%.2f ms (avg/p95) | "
+               "usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
+               st->cfg_hevc ? "HEVC" : "H264", st->cfg_w, st->cfg_h, fps, mbps,
+               dec_avg, dec_p95, rtt_ms,
+               static_cast<unsigned long long>(st->audio_cbs.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(st->drops.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(st->pad_tx.load(std::memory_order_relaxed)));
         }
         stat_t0 = now;
         stat_b0 = b;
@@ -662,16 +713,19 @@ static void net_loop(DirectState *st) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
   }
+
+  if (attached && st->jvm) st->jvm->DetachCurrentThread();
 }
 
-static void stop_global_state() {
+static void shutdown_state() {
   DirectState *st = nullptr;
   {
-    std::lock_guard<std::mutex> lk(g_state_mu);
-    st = g_state;
-    g_state = nullptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_st;
+    g_st = nullptr;
   }
   if (!st) return;
+  st->streaming.store(false, std::memory_order_release);
   st->running.store(false, std::memory_order_release);
   int fd = st->sock_fd.load(std::memory_order_acquire);
   if (fd >= 0) shutdown(fd, SHUT_RDWR);
@@ -679,11 +733,17 @@ static void stop_global_state() {
   {
     std::lock_guard<std::mutex> lk(st->codec_mu);
     stop_decoder_locked(st);
+    if (st->window) {
+      ANativeWindow_release(st->window);
+      st->window = nullptr;
+    }
   }
   close_audio(st);
-  if (st->window) {
-    ANativeWindow_release(st->window);
-    st->window = nullptr;
+  if (st->jvm && st->bridge_cls) {
+    JNIEnv *env = nullptr;
+    if (st->jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
+      env->DeleteGlobalRef(st->bridge_cls);
+    }
   }
   delete st;
 }
@@ -691,17 +751,14 @@ static void stop_global_state() {
 } /* namespace */
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_ps5disp_direct_MainActivity_nativeStart(JNIEnv *env, jclass /*cls*/,
-                                                 jobject surface, jstring jhost,
-                                                 jint jport) {
-  stop_global_state();
-  ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
-  if (!win) {
-    LOGE("ANativeWindow_fromSurface returned null");
-    return;
-  }
+Java_com_ps5disp_direct_DirectBridge_nativeInit(JNIEnv *env, jclass cls,
+                                                jstring jhost, jint jport) {
+  shutdown_state();
   auto *st = new DirectState();
-  st->window = win;
+  env->GetJavaVM(&st->jvm);
+  st->bridge_cls = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
+  st->mid_pad_output = env->GetStaticMethodID(cls, "onNativePadOutput", "(IIIII)V");
+  if (env->ExceptionCheck()) env->ExceptionClear();
   if (jhost) {
     const char *cs = env->GetStringUTFChars(jhost, nullptr);
     if (cs) {
@@ -712,36 +769,194 @@ Java_com_ps5disp_direct_MainActivity_nativeStart(JNIEnv *env, jclass /*cls*/,
   st->port = static_cast<int>(jport);
   st->running.store(true, std::memory_order_release);
   {
-    std::lock_guard<std::mutex> lk(g_state_mu);
-    g_state = st;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_st = st;
   }
   st->net_thread = std::thread(net_loop, st);
-  LOGI("nativeStart host=%s port=%d", st->host.c_str(), st->port);
+  LOGI("nativeInit host=%s port=%d", st->host.c_str(), st->port);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_ps5disp_direct_MainActivity_nativeStop(JNIEnv * /*env*/,
-                                                jclass /*cls*/) {
-  stop_global_state();
+Java_com_ps5disp_direct_DirectBridge_nativeShutdown(JNIEnv * /*env*/, jclass /*cls*/) {
+  shutdown_state();
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_ps5disp_direct_MainActivity_nativeRequestKeyframe(JNIEnv * /*env*/,
-                                                           jclass /*cls*/) {
-  std::lock_guard<std::mutex> lk(g_state_mu);
-  if (g_state) g_state->keyframe_req.store(true, std::memory_order_release);
+Java_com_ps5disp_direct_DirectBridge_nativeAttachSurface(JNIEnv *env, jclass /*cls*/,
+                                                         jobject surface) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  ANativeWindow *win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+  std::lock_guard<std::mutex> clk(g_st->codec_mu);
+  stop_decoder_locked(g_st);
+  if (g_st->window) ANativeWindow_release(g_st->window);
+  g_st->window = win;
+  LOGI("surface attached=%d", win ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeDetachSurface(JNIEnv * /*env*/, jclass /*cls*/) {
+  DirectState *st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_st;
+  }
+  if (!st) return;
+  st->streaming.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> clk(st->codec_mu);
+    stop_decoder_locked(st);
+    if (st->window) {
+      ANativeWindow_release(st->window);
+      st->window = nullptr;
+    }
+  }
+  close_audio(st);
+  LOGI("surface detached");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeStartStream(
+    JNIEnv * /*env*/, jclass /*cls*/, jint codec, jint resMode, jint bitrateMbps,
+    jboolean audioEnable, jboolean padEnable, jboolean rumbleEnable, jint userId) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  g_st->drops.store(0, std::memory_order_relaxed);
+  g_st->awaiting_keyframe.store(true, std::memory_order_release);
+  g_st->streaming.store(true, std::memory_order_release);
+  struct ps5disp_direct_stream_ctrl sc;
+  std::memset(&sc, 0, sizeof(sc));
+  sc.action = DIRECT_CTRL_START;
+  sc.codec = static_cast<uint8_t>(codec ? 1 : 0);
+  sc.res_mode = static_cast<uint8_t>(resMode == 5 ? 5 : 4);
+  sc.audio_enable = static_cast<uint8_t>(audioEnable ? 1 : 0);
+  sc.bitrate_mbps = static_cast<uint16_t>(bitrateMbps);
+  uint16_t fl = 0;
+  if (padEnable) fl |= DIRECT_CTRL_FLAG_PAD;
+  if (rumbleEnable) fl |= DIRECT_CTRL_FLAG_RUMBLE;
+  sc.flags = fl;
+  sc.user_id = static_cast<uint32_t>(userId);
+  send_stream_ctrl(g_st, sc);
+  LOGI("StartStream codec=%d res=%d mbps=%d audio=%d pad=%d rumble=%d user=0x%x",
+       sc.codec, sc.res_mode, sc.bitrate_mbps, sc.audio_enable,
+       padEnable ? 1 : 0, rumbleEnable ? 1 : 0, sc.user_id);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeStopStream(JNIEnv * /*env*/, jclass /*cls*/) {
+  DirectState *st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_st;
+  }
+  if (!st) return;
+  st->streaming.store(false, std::memory_order_release);
+  struct ps5disp_direct_stream_ctrl sc;
+  std::memset(&sc, 0, sizeof(sc));
+  sc.action = DIRECT_CTRL_STOP;
+  send_stream_ctrl(st, sc);
+  {
+    std::lock_guard<std::mutex> clk(st->codec_mu);
+    stop_decoder_locked(st);
+  }
+  close_audio(st);
+  LOGI("StopStream sent");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeQueryHostInfo(JNIEnv * /*env*/, jclass /*cls*/) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  struct ps5disp_direct_stream_ctrl sc;
+  std::memset(&sc, 0, sizeof(sc));
+  sc.action = DIRECT_CTRL_QUERY_INFO;
+  send_stream_ctrl(g_st, sc);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeRequestKeyframe(JNIEnv * /*env*/, jclass /*cls*/) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  g_st->awaiting_keyframe.store(true, std::memory_order_release);
+  send_record_locked(g_st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 3, mono_us(), nullptr, 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeSendPadState(
+    JNIEnv * /*env*/, jclass /*cls*/, jint buttons, jint lx, jint ly, jint rx, jint ry,
+    jint l2, jint r2, jint touchCount, jint t0Id, jint t0x, jint t0y,
+    jint t1Id, jint t1x, jint t1y) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st || !g_st->streaming.load(std::memory_order_relaxed)) return;
+  struct ps5disp_direct_pad_state p;
+  std::memset(&p, 0, sizeof(p));
+  p.buttons = static_cast<uint32_t>(buttons);
+  p.lx = static_cast<uint8_t>(std::clamp(lx, 0, 255));
+  p.ly = static_cast<uint8_t>(std::clamp(ly, 0, 255));
+  p.rx = static_cast<uint8_t>(std::clamp(rx, 0, 255));
+  p.ry = static_cast<uint8_t>(std::clamp(ry, 0, 255));
+  p.l2 = static_cast<uint8_t>(std::clamp(l2, 0, 255));
+  p.r2 = static_cast<uint8_t>(std::clamp(r2, 0, 255));
+  p.touch_count = static_cast<uint8_t>(std::clamp(touchCount, 0, 2));
+  p.touch0_id = static_cast<uint8_t>(t0Id & 0x7f);
+  p.touch0_x = static_cast<uint16_t>(std::clamp(t0x, 0, 1919));
+  p.touch0_y = static_cast<uint16_t>(std::clamp(t0y, 0, 1079));
+  p.touch1_id = static_cast<uint8_t>(t1Id & 0x7f);
+  p.touch1_x = static_cast<uint16_t>(std::clamp(t1x, 0, 1919));
+  p.touch1_y = static_cast<uint16_t>(std::clamp(t1y, 0, 1079));
+  uint8_t buf[PS5DISP_DIRECT_PAD_STATE_SIZE];
+  ps5disp_direct_encode_pad(buf, &p);
+  if (send_record_locked(g_st, DIRECT_OP_PAD_STATE, 0,
+                         g_st->seq_pad.fetch_add(1, std::memory_order_relaxed) + 1,
+                         0, mono_us(), buf, sizeof(buf))) {
+    g_st->pad_tx.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeSendPadMotion(
+    JNIEnv * /*env*/, jclass /*cls*/, jfloat gx, jfloat gy, jfloat gz,
+    jfloat ax, jfloat ay, jfloat az) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st || !g_st->streaming.load(std::memory_order_relaxed)) return;
+  struct ps5disp_direct_pad_motion m = {{gx, gy, gz}, {ax, ay, az}};
+  uint8_t buf[PS5DISP_DIRECT_PAD_MOTION_SIZE];
+  ps5disp_direct_encode_motion(buf, &m);
+  send_record_locked(g_st, DIRECT_OP_PAD_MOTION, 0,
+                     g_st->seq_pad.fetch_add(1, std::memory_order_relaxed) + 1,
+                     0, mono_us(), buf, sizeof(buf));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_ps5disp_direct_MainActivity_nativeGetStats(JNIEnv *env,
-                                                    jclass /*cls*/) {
-  std::string out = "PS5 Direct: idle";
+Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
+                                                            jclass /*cls*/) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return env->NewStringUTF("{\"connected\":false,\"host_info\":null}");
+  double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0;
+  std::string hinfo;
   {
-    std::lock_guard<std::mutex> lk(g_state_mu);
-    if (g_state) {
-      std::lock_guard<std::mutex> hlk(g_state->hud_mu);
-      out = g_state->hud_text;
-    }
+    std::lock_guard<std::mutex> slk(g_st->stat_mu);
+    fps = g_st->last_fps;
+    mbps = g_st->last_mbps;
+    davg = g_st->last_dec_avg;
+    dp95 = g_st->last_dec_p95;
+    hinfo = g_st->host_info_json;
   }
-  return env->NewStringUTF(out.c_str());
+  double rtt = static_cast<double>(g_st->last_rtt_us.load(std::memory_order_relaxed)) * 1e-3;
+  char buf[2048];
+  std::snprintf(
+      buf, sizeof(buf),
+      "{\"connected\":%s,\"streaming\":%s,\"usb_rtt_ms\":%.2f,\"codec\":\"%s\","
+      "\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
+      "\"dec_avg_ms\":%.2f,\"dec_p95_ms\":%.2f,\"audio_cb\":%llu,"
+      "\"drops\":%llu,\"pad_tx\":%llu,\"host_info\":%s}",
+      g_st->connected.load(std::memory_order_relaxed) ? "true" : "false",
+      g_st->streaming.load(std::memory_order_relaxed) ? "true" : "false",
+      rtt, g_st->cfg_hevc ? "HEVC" : "H.264", g_st->cfg_w, g_st->cfg_h,
+      fps, mbps, davg, dp95,
+      static_cast<unsigned long long>(g_st->audio_cbs.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_st->drops.load(std::memory_order_relaxed)),
+      static_cast<unsigned long long>(g_st->pad_tx.load(std::memory_order_relaxed)),
+      hinfo.c_str());
+  return env->NewStringUTF(buf);
 }

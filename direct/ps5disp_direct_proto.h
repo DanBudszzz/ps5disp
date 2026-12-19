@@ -41,6 +41,68 @@ enum {
   DIRECT_OP_PING = 5,
   DIRECT_OP_PONG = 6,
   DIRECT_OP_KEYFRAME_REQ = 7,
+  DIRECT_OP_PAD_STATE = 8,
+  DIRECT_OP_PAD_MOTION = 9,
+  DIRECT_OP_PAD_OUTPUT = 10,
+  DIRECT_OP_HOST_INFO = 11,
+  DIRECT_OP_STREAM_CTRL = 12,
+};
+
+#define PS5DISP_DIRECT_PAD_STATE_SIZE   24u
+#define PS5DISP_DIRECT_PAD_MOTION_SIZE  24u
+#define PS5DISP_DIRECT_PAD_OUTPUT_SIZE  8u
+#define PS5DISP_DIRECT_STREAM_CTRL_SIZE 16u
+#define PS5DISP_DIRECT_HOST_INFO_MAX    1024u
+
+/* DIRECT_OP_STREAM_CTRL actions */
+enum {
+  DIRECT_CTRL_STOP = 0,
+  DIRECT_CTRL_START = 1,
+  DIRECT_CTRL_QUERY_INFO = 2,
+  DIRECT_CTRL_REOPEN_PAD = 3,
+};
+
+/* DIRECT_OP_STREAM_CTRL flags */
+#define DIRECT_CTRL_FLAG_PAD    0x0001u
+#define DIRECT_CTRL_FLAG_RUMBLE 0x0002u
+
+struct ps5disp_direct_pad_state {
+  uint32_t buttons;
+  uint8_t lx, ly, rx, ry;
+  uint8_t l2, r2;
+  uint8_t touch_count;
+  uint8_t touch0_id;
+  uint16_t touch0_x, touch0_y;
+  uint8_t touch1_id;
+  uint8_t pad_flags;
+  uint16_t touch1_x, touch1_y;
+  uint16_t reserved;
+};
+
+struct ps5disp_direct_pad_motion {
+  float gyro[3];
+  float accel[3];
+};
+
+struct ps5disp_direct_pad_output {
+  uint8_t motor_heavy;
+  uint8_t motor_light;
+  uint8_t color_r;
+  uint8_t color_g;
+  uint8_t color_b;
+  uint8_t flags;
+  uint8_t reserved[2];
+};
+
+struct ps5disp_direct_stream_ctrl {
+  uint8_t action;
+  uint8_t codec;       /* 0 = H.264, 1 = HEVC */
+  uint8_t res_mode;    /* 4 = 1080p, 5 = 1440p */
+  uint8_t audio_enable;
+  uint16_t bitrate_mbps;
+  uint16_t flags;      /* DIRECT_CTRL_FLAG_* */
+  uint32_t user_id;    /* 0 = auto */
+  uint32_t reserved;
 };
 
 /* DIRECT_OP_CONFIG flags */
@@ -164,6 +226,132 @@ static inline size_t ps5disp_direct_zlp_pad(uint8_t *buf, size_t len, size_t cap
     }
   }
   return len;
+}
+
+static inline void ps5disp_direct_encode_pad(
+    uint8_t out[PS5DISP_DIRECT_PAD_STATE_SIZE],
+    const struct ps5disp_direct_pad_state *p) {
+  ps5disp_dir_wr32(out + 0, p->buttons);
+  out[4] = p->lx;
+  out[5] = p->ly;
+  out[6] = p->rx;
+  out[7] = p->ry;
+  out[8] = p->l2;
+  out[9] = p->r2;
+  out[10] = p->touch_count;
+  out[11] = p->touch0_id;
+  ps5disp_dir_wr16(out + 12, p->touch0_x);
+  ps5disp_dir_wr16(out + 14, p->touch0_y);
+  out[16] = p->touch1_id;
+  out[17] = p->pad_flags;
+  ps5disp_dir_wr16(out + 18, p->touch1_x);
+  ps5disp_dir_wr16(out + 20, p->touch1_y);
+  ps5disp_dir_wr16(out + 22, p->reserved);
+}
+
+static inline int ps5disp_direct_decode_pad(
+    const uint8_t *in, size_t len, struct ps5disp_direct_pad_state *p) {
+  if (len < PS5DISP_DIRECT_PAD_STATE_SIZE) return -1;
+  p->buttons = ps5disp_dir_rd32(in + 0);
+  p->lx = in[4];
+  p->ly = in[5];
+  p->rx = in[6];
+  p->ry = in[7];
+  p->l2 = in[8];
+  p->r2 = in[9];
+  p->touch_count = in[10] > 2u ? 2u : in[10];
+  p->touch0_id = in[11];
+  p->touch0_x = ps5disp_dir_rd16(in + 12);
+  p->touch0_y = ps5disp_dir_rd16(in + 14);
+  p->touch1_id = in[16];
+  p->pad_flags = in[17];
+  p->touch1_x = ps5disp_dir_rd16(in + 18);
+  p->touch1_y = ps5disp_dir_rd16(in + 20);
+  p->reserved = ps5disp_dir_rd16(in + 22);
+  return 0;
+}
+
+static inline void ps5disp_direct_encode_motion(
+    uint8_t out[PS5DISP_DIRECT_PAD_MOTION_SIZE],
+    const struct ps5disp_direct_pad_motion *m) {
+  uint32_t tmp;
+  for (int i = 0; i < 3; ++i) {
+    memcpy(&tmp, &m->gyro[i], 4);
+    ps5disp_dir_wr32(out + (size_t)(i * 4), tmp);
+  }
+  for (int i = 0; i < 3; ++i) {
+    memcpy(&tmp, &m->accel[i], 4);
+    ps5disp_dir_wr32(out + 12u + (size_t)(i * 4), tmp);
+  }
+}
+
+static inline int ps5disp_direct_decode_motion(
+    const uint8_t *in, size_t len, struct ps5disp_direct_pad_motion *m) {
+  if (len < PS5DISP_DIRECT_PAD_MOTION_SIZE) return -1;
+  uint32_t tmp;
+  for (int i = 0; i < 3; ++i) {
+    tmp = ps5disp_dir_rd32(in + (size_t)(i * 4));
+    memcpy(&m->gyro[i], &tmp, 4);
+  }
+  for (int i = 0; i < 3; ++i) {
+    tmp = ps5disp_dir_rd32(in + 12u + (size_t)(i * 4));
+    memcpy(&m->accel[i], &tmp, 4);
+  }
+  return 0;
+}
+
+static inline void ps5disp_direct_encode_pad_output(
+    uint8_t out[PS5DISP_DIRECT_PAD_OUTPUT_SIZE],
+    const struct ps5disp_direct_pad_output *o) {
+  out[0] = o->motor_heavy;
+  out[1] = o->motor_light;
+  out[2] = o->color_r;
+  out[3] = o->color_g;
+  out[4] = o->color_b;
+  out[5] = o->flags;
+  out[6] = o->reserved[0];
+  out[7] = o->reserved[1];
+}
+
+static inline int ps5disp_direct_decode_pad_output(
+    const uint8_t *in, size_t len, struct ps5disp_direct_pad_output *o) {
+  if (len < PS5DISP_DIRECT_PAD_OUTPUT_SIZE) return -1;
+  o->motor_heavy = in[0];
+  o->motor_light = in[1];
+  o->color_r = in[2];
+  o->color_g = in[3];
+  o->color_b = in[4];
+  o->flags = in[5];
+  o->reserved[0] = in[6];
+  o->reserved[1] = in[7];
+  return 0;
+}
+
+static inline void ps5disp_direct_encode_stream_ctrl(
+    uint8_t out[PS5DISP_DIRECT_STREAM_CTRL_SIZE],
+    const struct ps5disp_direct_stream_ctrl *c) {
+  out[0] = c->action;
+  out[1] = c->codec;
+  out[2] = c->res_mode;
+  out[3] = c->audio_enable;
+  ps5disp_dir_wr16(out + 4, c->bitrate_mbps);
+  ps5disp_dir_wr16(out + 6, c->flags);
+  ps5disp_dir_wr32(out + 8, c->user_id);
+  ps5disp_dir_wr32(out + 12, c->reserved);
+}
+
+static inline int ps5disp_direct_decode_stream_ctrl(
+    const uint8_t *in, size_t len, struct ps5disp_direct_stream_ctrl *c) {
+  if (len < PS5DISP_DIRECT_STREAM_CTRL_SIZE) return -1;
+  c->action = in[0];
+  c->codec = in[1];
+  c->res_mode = in[2];
+  c->audio_enable = in[3];
+  c->bitrate_mbps = ps5disp_dir_rd16(in + 4);
+  c->flags = ps5disp_dir_rd16(in + 6);
+  c->user_id = ps5disp_dir_rd32(in + 8);
+  c->reserved = ps5disp_dir_rd32(in + 12);
+  return 0;
 }
 
 #ifdef __cplusplus

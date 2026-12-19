@@ -28,7 +28,7 @@ Turn a rooted Android USB-C tablet into a **zero-Wi-Fi, single-cable portable PS
 ```
 
 - **Path A (primary full-featured bridge, Rung 2):** `ProsperoSunshine` runs on the PS5 at `127.0.0.1` (`TCP 47984, 47989, 48010`; `UDP 47998, 47999, 48000, 48002, 48010`). `ps5_usb_mux.elf` and `tablet_usb_mux` multiplex those flows across two bulk endpoints with strict 4-lane priority scheduling and ZLP-avoidance framing. Moonlight/Artemis on the tablet connects to `127.0.0.1` with Wi-Fi completely OFF, including DualSense/gamepad input forwarding.
-- **Path B (experimental zero-Sunshine direct display, `direct/`):** `ps5_direct_disp.elf` streams raw `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `INT16` PCM over a 28-byte `"PS5V"` wire protocol directly across `ugen` async bulk → FunctionFS AIO → `127.0.0.1:47950` → zero-Gradle `Ps5DispDirect.apk` (`AMediaCodec` `KEY_LOW_LATENCY=1` + Qualcomm vendor flags + `AAudio` exclusive low-latency + `120 Hz` `SurfaceView`). Completely removes Sunshine, ENet, FEC, RTSP, Opus, and UDP/TCP multiplexing.
+- **Path B (experimental zero-Sunshine direct display + DualSense, `direct/`):** `ps5_direct_disp.elf` runs standby-first (reporting PS5 FW & profiles via `DIRECT_OP_HOST_INFO`) and, on `Start Display`, streams raw `Avcap2` Annex-B HEVC/H.264 + 48 kHz stereo `INT16` PCM while binding a native virtual DualSense controller directly to the chosen PS5 user profile via `libSceMbus` (zero `"Who's using this controller?"` popup), forwarding buttons, sticks, triggers, 2-finger touchpad, optional gyro/accel, dual-motor rumble, and RGB lightbar color sync over the 28-byte `"PS5V"` protocol → FunctionFS AIO → `127.0.0.1:47950` → zero-Gradle `Ps5DispDirect.apk` (`Broadcast Preflight Launcher Deck` + `AMediaCodec` `KEY_LOW_LATENCY=1` + QTI vendor flags + `AAudio` `EXCLUSIVE` + `120 Hz` `SurfaceView` + In-Stream Quick Panel).
 
 ---
 
@@ -110,9 +110,14 @@ Tested on jailbroken PS5 (`192.168.1.10`, `ugen2.7`, `HS`) ↔ Redmi Pad Pro (`2
 | Measured `dec_p95_ms` | N/A (avg only in overlay) | **`8.58 ms`** (`7.71–10.03 ms` over 10 s) | Below Path A avg |
 | USB / transport RTT | `1–2 ms` (`1 ms` var) | **`1.39 ms`** median (`1.00–4.23 ms`; `0.87–1.16 ms` first run) | Parity / tighter |
 | Steady-state drops / USB errors | `0` recoveries | `0` steady-state drops (`10` startup pre-IDR), `0` USB errors | Parity |
-| Controller forwarding | **Yes** (`pads=1`, tablet-attached gamepad) | Not yet (pair DualSense directly to PS5) | Path A advantage |
+| Controller forwarding | **Yes** (`pads=1`, tablet-attached gamepad) | **Yes** (`libSceMbus` bound virtual DualSense, `054C:0CE6` batt/touchpad/rumble/lightbar/gyro) | **Feature parity** |
 
-> **Honest note:** Path B eliminates **3.24 ms** of decode latency plus all Sunshine/ENet/Opus overhead and runs cleanly at `120 Hz` on the Redmi Pad Pro, though its `3.50–4.78 Mbps` sample above reflects the static PS5 home menu (an active 3D game scene and 240 fps optical glass-to-glass capture remain optional follow-ups). Keep `/data/prosperosunshine/control_lan` deleted on untrusted LANs when returning to Path A.
+> **Path B v2 live hardware verification (`Ps5DispDirect.apk` `197K`, static `libc++`):**
+> - Auto-detected PS5 FW `11.60` + profiles (`AsherRob20`, `User1`), USB-C RTT, and Bluetooth DualSense (`054C:0CE6`, `batt=45%`, `vib=true`, `light=true`, `touch=true`, `gyro=true`) live on the **Broadcast Preflight Launcher Deck**.
+> - `klog` confirmed silent profile bind with zero `"Who's using this controller?"` popup: `[onDeviceAdded] Assigned device userId:0x11d0ae05` (`deviceId=0x20030d`).
+> - Live 3D gameplay telemetry: **`HEVC 1920x1080 | 59.9 fps | 16.9 Mbps | dec 6.78/9.42 ms | usb 1.62 ms | Pad 45% | tx=319 | drops=3`** (and `6.22–6.99 ms avg` / `0.83–1.71 ms` USB RTT at idle).
+> - In-Stream Quick Panel opens via System Back gesture or 3-finger tap (`PS Button`, `Touchpad Click`, `Force Keyframe`, `HUD`/`Rumble`/`Lightbar`/`Gyro`, `40/80/120 Mbps`, `Resume Display`, `Return to Launcher`).
+> - Keep `/data/prosperosunshine/control_lan` deleted on untrusted LANs when returning to Path A.
 
 > **Real-PS5 fixes applied in this series:**
 > 1. **FreeBSD `config_index` vs `bConfigurationValue`** (`ps5/ps5_usb.h/.c`): `USB_GET_CONFIG`/`USB_SET_CONFIG` take 0-based `config_index`, not `bConfigurationValue`; fixed and `data_fd` opened after config switch.

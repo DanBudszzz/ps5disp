@@ -63,6 +63,60 @@ int main(void) {
     }
   }
 
-  printf("all ps5disp_direct_proto tests passed (incl. full 0..65536 ZLP sweep)\n");
+  /* 4. PAD_STATE roundtrip */
+  struct ps5disp_direct_pad_state ps_in, ps_out;
+  memset(&ps_in, 0, sizeof(ps_in));
+  ps_in.buttons = 0x114401u;
+  ps_in.lx = 12; ps_in.ly = 240; ps_in.rx = 128; ps_in.ry = 64;
+  ps_in.l2 = 200; ps_in.r2 = 255;
+  ps_in.touch_count = 2;
+  ps_in.touch0_id = 3; ps_in.touch0_x = 960; ps_in.touch0_y = 540;
+  ps_in.touch1_id = 7; ps_in.touch1_x = 1919; ps_in.touch1_y = 1079;
+  ps_in.pad_flags = 1;
+  uint8_t pbuf[PS5DISP_DIRECT_PAD_STATE_SIZE];
+  ps5disp_direct_encode_pad(pbuf, &ps_in);
+  CHECK(ps5disp_direct_decode_pad(pbuf, sizeof(pbuf) - 1, &ps_out) == -1, "pad short");
+  CHECK(ps5disp_direct_decode_pad(pbuf, sizeof(pbuf), &ps_out) == 0, "pad decode");
+  CHECK(ps_out.buttons == ps_in.buttons && ps_out.lx == 12 && ps_out.ly == 240 &&
+        ps_out.rx == 128 && ps_out.ry == 64 && ps_out.l2 == 200 && ps_out.r2 == 255 &&
+        ps_out.touch_count == 2 && ps_out.touch0_id == 3 && ps_out.touch0_x == 960 &&
+        ps_out.touch0_y == 540 && ps_out.touch1_id == 7 && ps_out.touch1_x == 1919 &&
+        ps_out.touch1_y == 1079 && ps_out.pad_flags == 1, "pad fields");
+
+  /* 5. PAD_MOTION roundtrip */
+  struct ps5disp_direct_pad_motion pm_in = {{0.25f, -1.5f, 3.0f}, {0.1f, 0.98f, -0.05f}}, pm_out;
+  uint8_t mbuf[PS5DISP_DIRECT_PAD_MOTION_SIZE];
+  ps5disp_direct_encode_motion(mbuf, &pm_in);
+  CHECK(ps5disp_direct_decode_motion(mbuf, sizeof(mbuf), &pm_out) == 0, "motion decode");
+  CHECK(memcmp(&pm_in, &pm_out, sizeof(pm_in)) == 0, "motion fields");
+
+  /* 6. PAD_OUTPUT roundtrip */
+  struct ps5disp_direct_pad_output po_in = {180, 90, 0x55, 0x90, 0xf5, 1, {0, 0}}, po_out;
+  uint8_t obuf[PS5DISP_DIRECT_PAD_OUTPUT_SIZE];
+  ps5disp_direct_encode_pad_output(obuf, &po_in);
+  CHECK(ps5disp_direct_decode_pad_output(obuf, sizeof(obuf), &po_out) == 0, "output decode");
+  CHECK(po_out.motor_heavy == 180 && po_out.motor_light == 90 &&
+        po_out.color_r == 0x55 && po_out.color_g == 0x90 && po_out.color_b == 0xf5,
+        "output fields");
+
+  /* 7. STREAM_CTRL roundtrip */
+  struct ps5disp_direct_stream_ctrl sc_in = {DIRECT_CTRL_START, 1, 4, 1, 80,
+      DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE, 0x10001234u, 0}, sc_out;
+  uint8_t sbuf[PS5DISP_DIRECT_STREAM_CTRL_SIZE];
+  ps5disp_direct_encode_stream_ctrl(sbuf, &sc_in);
+  CHECK(ps5disp_direct_decode_stream_ctrl(sbuf, sizeof(sbuf), &sc_out) == 0, "ctrl decode");
+  CHECK(sc_out.action == DIRECT_CTRL_START && sc_out.codec == 1 && sc_out.res_mode == 4 &&
+        sc_out.audio_enable == 1 && sc_out.bitrate_mbps == 80 &&
+        sc_out.flags == (DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE) &&
+        sc_out.user_id == 0x10001234u, "ctrl fields");
+
+  /* 8. HOST_INFO framing */
+  const char *j = "{\"fw\":\"11.60\",\"streaming\":0}";
+  size_t jo = ps5disp_direct_append(buf, 0, sizeof(buf), DIRECT_OP_HOST_INFO, 0, 1, 0, 0,
+                                    j, (uint32_t)strlen(j));
+  CHECK(jo == PS5DISP_DIRECT_HDR_SIZE + strlen(j), "host info len");
+  CHECK(ps5disp_direct_decode_hdr(buf, &h) == 0 && h.op == DIRECT_OP_HOST_INFO, "host info hdr");
+
+  printf("all ps5disp_direct_proto tests passed (incl. pad/ctrl/host_info + 0..65536 ZLP sweep)\n");
   return 0;
 }

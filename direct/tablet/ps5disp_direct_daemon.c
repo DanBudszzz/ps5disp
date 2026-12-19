@@ -90,25 +90,44 @@ struct direct_daemon {
   size_t tx_len;
   uint8_t last_cfg[PS5DISP_DIRECT_HDR_SIZE + 4096];
   size_t last_cfg_len;
-  uint8_t client_rx[4096];
+  uint8_t last_host_info[PS5DISP_DIRECT_HDR_SIZE + 2048];
+  size_t last_host_info_len;
+  uint8_t client_rx[8192];
   size_t client_rx_len;
   uint64_t rx_bytes;
   uint64_t rx_frames;
   uint64_t rx_audio;
+  uint64_t tx_pad;
   uint64_t drop_pkts;
   uint64_t usb_errs;
 };
 
-static void send_usb_ctrl(struct ffs_aio *aio, uint8_t op, uint32_t seq,
-                          uint32_t aux, uint64_t pts_us) {
+static void send_usb_record(struct ffs_aio *aio, uint8_t op, uint16_t flags,
+                            uint32_t seq, uint32_t aux, uint64_t pts_us,
+                            const void *payload, uint32_t payload_len) {
   int slot = ffs_aio_find_free_tx(aio);
   if (slot < 0) return;
   uint8_t *dst = aio->tx[slot].buf;
-  size_t len = ps5disp_direct_append(dst, 0, PS5DISP_DIRECT_XFER_SIZE, op, 0,
-                                     seq, aux, pts_us, NULL, 0);
+  size_t len = ps5disp_direct_append(dst, 0, PS5DISP_DIRECT_XFER_SIZE, op, flags,
+                                     seq, aux, pts_us, payload, payload_len);
   if (!len) return;
   len = ps5disp_direct_zlp_pad(dst, len, PS5DISP_DIRECT_XFER_SIZE);
   ffs_aio_submit_tx(aio, slot, NULL, len);
+}
+
+static void send_usb_ctrl(struct ffs_aio *aio, uint8_t op, uint32_t seq,
+                          uint32_t aux, uint64_t pts_us) {
+  send_usb_record(aio, op, 0, seq, aux, pts_us, NULL, 0);
+}
+
+static void send_usb_query_info(struct ffs_aio *aio) {
+  struct ps5disp_direct_stream_ctrl sc;
+  memset(&sc, 0, sizeof(sc));
+  sc.action = DIRECT_CTRL_QUERY_INFO;
+  uint8_t sbuf[PS5DISP_DIRECT_STREAM_CTRL_SIZE];
+  ps5disp_direct_encode_stream_ctrl(sbuf, &sc);
+  send_usb_record(aio, DIRECT_OP_STREAM_CTRL, 0, 0, 0, mono_ns() / 1000ull,
+                  sbuf, sizeof(sbuf));
 }
 
 static void client_close(struct direct_daemon *d) {
@@ -203,8 +222,15 @@ static void handle_usb_rx(struct direct_daemon *d, struct ffs_aio *aio,
       send_usb_ctrl(aio, DIRECT_OP_PONG, h.seq, h.aux, h.pts_us);
     } else if (h.op == DIRECT_OP_PONG) {
       client_queue_bytes(d, buf + off, rec_len, 1);
+    } else if (h.op == DIRECT_OP_HOST_INFO && rec_len <= sizeof(d->last_host_info)) {
+      memcpy(d->last_host_info, buf + off, rec_len);
+      d->last_host_info_len = rec_len;
+      client_queue_bytes(d, buf + off, rec_len, 1);
+    } else if (h.op == DIRECT_OP_PAD_OUTPUT) {
+      client_queue_bytes(d, buf + off, rec_len, 1);
     } else if (h.op == DIRECT_OP_HELLO) {
-      send_usb_ctrl(aio, DIRECT_OP_KEYFRAME_REQ, 0, 1, mono_ns() / 1000ull);
+      d->last_cfg_len = 0;
+      send_usb_query_info(aio);
     }
     off += rec_len;
   }
@@ -235,10 +261,16 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
     }
     size_t rec_len = PS5DISP_DIRECT_HDR_SIZE + (size_t)h.payload_len;
     if (off + rec_len > d->client_rx_len) break;
+    const uint8_t *pl = d->client_rx + off + PS5DISP_DIRECT_HDR_SIZE;
     if (h.op == DIRECT_OP_KEYFRAME_REQ) {
       send_usb_ctrl(aio, DIRECT_OP_KEYFRAME_REQ, h.seq, h.aux, mono_ns() / 1000ull);
     } else if (h.op == DIRECT_OP_PING) {
       send_usb_ctrl(aio, DIRECT_OP_PING, h.seq, h.aux, h.pts_us);
+    } else if (h.op == DIRECT_OP_PAD_STATE || h.op == DIRECT_OP_PAD_MOTION ||
+               h.op == DIRECT_OP_STREAM_CTRL) {
+      send_usb_record(aio, h.op, h.flags, h.seq, h.aux, h.pts_us, pl,
+                      h.payload_len);
+      if (h.op == DIRECT_OP_PAD_STATE) d->tx_pad++;
     }
     off += rec_len;
   }
@@ -433,11 +465,14 @@ static int run_worker(void *ctx, int notify_fd) {
         client_close(&d);
         d.client_fd = cfd;
         LOG("viewer connected fd=%d", cfd);
+        if (d.last_host_info_len > 0) {
+          client_queue_bytes(&d, d.last_host_info, d.last_host_info_len, 1);
+        }
         if (d.last_cfg_len > 0) {
           client_queue_bytes(&d, d.last_cfg, d.last_cfg_len, 1);
         }
         if (rx_armed) {
-          send_usb_ctrl(&aio, DIRECT_OP_KEYFRAME_REQ, 0, 1, now / 1000ull);
+          send_usb_query_info(&aio);
         }
       }
     }
