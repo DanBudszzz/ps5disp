@@ -21,7 +21,16 @@ ZIPALIGN="$BUILD_TOOLS/zipalign"
 APKSIGNER="$BUILD_TOOLS/apksigner"
 
 rm -rf "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg" "$BUILD/gen" "$BUILD/Ps5DispDirect.unsigned.apk" "$BUILD/Ps5DispDirect.aligned.apk" "$BUILD/Ps5DispDirect.apk"
-mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg/lib/arm64-v8a" "$BUILD/gen"
+mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/pkg/lib/arm64-v8a" "$BUILD/pkg/assets" "$BUILD/gen"
+
+if [[ ! -f "$DIRECT_DIR/ps5_direct_disp.elf" ]]; then
+  echo "ERROR: Missing $DIRECT_DIR/ps5_direct_disp.elf — build it first." >&2
+  exit 1
+fi
+if [[ ! -f "$DIRECT_DIR/tablet/ps5disp_direct_daemon-aarch64" ]]; then
+  echo "ERROR: Missing $DIRECT_DIR/tablet/ps5disp_direct_daemon-aarch64 — build it first." >&2
+  exit 1
+fi
 
 echo "[1/6] Compiling libps5disp_direct.so (arm64-v8a)..."
 "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -fPIC -shared -static-libstdc++ \
@@ -48,9 +57,12 @@ echo "[4/6] Dexing bytecode with d8..."
 mapfile -t CLASS_FILES < <(find "$BUILD/classes" -name '*.class')
 PATH="$JAVA_HOME/bin:$PATH" "$D8" --min-api 31 --lib "$PLATFORM_JAR" --output "$BUILD/dex" "${CLASS_FILES[@]}"
 
-echo "[5/6] Packaging classes.dex + libps5disp_direct.so..."
+echo "[5/6] Packaging classes.dex + libps5disp_direct.so + assets/..."
 cp "$BUILD/dex/classes.dex" "$BUILD/pkg/classes.dex"
-(cd "$BUILD/pkg" && zip -q -r "$BUILD/Ps5DispDirect.unsigned.apk" classes.dex lib/)
+cp "$DIRECT_DIR/ps5_direct_disp.elf" "$BUILD/pkg/assets/ps5_direct_disp.elf"
+cp "$DIRECT_DIR/tablet/ps5disp_direct_daemon-aarch64" "$BUILD/pkg/assets/ps5disp_direct_daemon"
+chmod 644 "$BUILD/pkg/assets/ps5_direct_disp.elf" "$BUILD/pkg/assets/ps5disp_direct_daemon"
+(cd "$BUILD/pkg" && zip -q -r "$BUILD/Ps5DispDirect.unsigned.apk" classes.dex lib/ assets/)
 "$ZIPALIGN" -f -p 4 "$BUILD/Ps5DispDirect.unsigned.apk" "$BUILD/Ps5DispDirect.aligned.apk"
 
 KEYSTORE="$BUILD/debug.keystore"

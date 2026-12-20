@@ -1,6 +1,7 @@
 package com.ps5disp.direct;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -8,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Display;
@@ -23,6 +25,9 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -58,14 +63,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mSmoothPacing = true;
     private boolean mAutoConnect = false;
     private int mSelectedUserId = 0;  // 0 = Auto
+    private String mPs5Ip = "192.168.1.10";
 
     // Runtime state
     private boolean mInStream = false;
     private boolean mQuickPanelOpen = false;
     private boolean mHudVisible = true;
     private boolean mSurfaceReady = false;
-    private boolean mDaemonConnected = false;
-    private boolean mHostInfoReady = false;
+    private volatile boolean mDaemonConnected = false;
+    private volatile boolean mHostInfoReady = false;
+    private boolean mSetupBusy = false;
+    private String mSetupStatusMsg = null;
     private boolean mHidrawAvailable = false;
     private boolean mHidrawGrabbed = false;
     private boolean mPadOnlyActive = false;
@@ -96,6 +104,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     // Launcher dynamic views
     private TextView mTopLinkPill;
     private TextView mTopHzPill;
+    private EditText mPs5IpEdit;
+    private TextView mSendElfBtn;
     private TextView mStage1Dot, mStage1Status, mStage1Meta;
     private TextView mStage2Dot, mStage2Status, mStage2Meta;
     private TextView mStage3Dot, mStage3Status, mStage3Meta;
@@ -193,6 +203,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mSmoothPacing = mPrefs.getBoolean("smooth_pacing", true);
         mAutoConnect = mPrefs.getBoolean("auto_connect", false);
         mSelectedUserId = mPrefs.getInt("user_id", 0);
+        mPs5Ip = mPrefs.getString("ps5_ip", "192.168.1.10");
+        if (mPs5Ip == null || mPs5Ip.trim().isEmpty()) mPs5Ip = "192.168.1.10";
     }
 
     private void savePrefs() {
@@ -208,6 +220,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 .putBoolean("smooth_pacing", mSmoothPacing)
                 .putBoolean("auto_connect", mAutoConnect)
                 .putInt("user_id", mSelectedUserId)
+                .putString("ps5_ip", mPs5Ip)
                 .apply();
     }
 
@@ -293,6 +306,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         });
 
         setContentView(mRoot);
+        if (mLauncherRoot != null) mLauncherRoot.requestFocus();
         applySystemBars(false);
     }
 
@@ -303,6 +317,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
         mLauncherRoot = new LinearLayout(this);
         mLauncherRoot.setOrientation(LinearLayout.VERTICAL);
+        mLauncherRoot.setFocusable(true);
+        mLauncherRoot.setFocusableInTouchMode(true);
         int padH = Theme.dp(this, 18);
         int padV = Theme.dp(this, 10);
         mLauncherRoot.setPadding(padH, padV, padH, padV);
@@ -334,6 +350,54 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
         View spacer = new View(this);
         topBar.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView ipLabel = new TextView(this);
+        ipLabel.setText("PS5 IP");
+        ipLabel.setTextColor(Theme.COOL_MUTED);
+        ipLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        ipLabel.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        LinearLayout.LayoutParams iplLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        iplLp.rightMargin = Theme.dp(this, 6);
+        topBar.addView(ipLabel, iplLp);
+
+        mPs5IpEdit = new EditText(this);
+        mPs5IpEdit.setText(mPs5Ip);
+        mPs5IpEdit.setHint("192.168.1.10");
+        mPs5IpEdit.setHintTextColor(Theme.COOL_DIM);
+        mPs5IpEdit.setTextColor(Theme.CHALK_INK);
+        mPs5IpEdit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        Theme.styleMono(mPs5IpEdit);
+        mPs5IpEdit.setSingleLine(true);
+        mPs5IpEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        mPs5IpEdit.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        mPs5IpEdit.setGravity(Gravity.CENTER_VERTICAL);
+        mPs5IpEdit.setPadding(Theme.dp(this, 10), 0, Theme.dp(this, 10), 0);
+        mPs5IpEdit.setBackground(Theme.box(Theme.MIDNIGHT_GROUND, Theme.RULE_STRONG,
+                Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
+        mPs5IpEdit.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                commitPs5IpFromField();
+                hideKeyboard(v);
+                if (mLauncherRoot != null) mLauncherRoot.requestFocus();
+                return true;
+            }
+            return false;
+        });
+        mPs5IpEdit.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) commitPs5IpFromField();
+        });
+        LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
+                Theme.dp(this, 138), Theme.dp(this, 48));
+        ipLp.rightMargin = Theme.dp(this, 8);
+        topBar.addView(mPs5IpEdit, ipLp);
+
+        mSendElfBtn = makeSecondaryButton("Send ELF");
+        mSendElfBtn.setOnClickListener(v -> startSendElfOnly());
+        LinearLayout.LayoutParams elfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 48));
+        elfLp.rightMargin = Theme.dp(this, 8);
+        topBar.addView(mSendElfBtn, elfLp);
 
         mTopHzPill = new TextView(this);
         mTopHzPill.setText(mRefreshLabel);
@@ -473,14 +537,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         left.addView(actRow);
 
         mStartBtn = new TextView(this);
-        mStartBtn.setText("Start Display");
+        mStartBtn.setText("One-Click Setup & Start");
         mStartBtn.setGravity(Gravity.CENTER);
         mStartBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         mStartBtn.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         mStartBtn.setTextColor(Theme.MIDNIGHT_GROUND);
         mStartBtn.setBackground(Theme.primaryButtonBg(this));
         mStartBtn.setFocusable(true);
-        mStartBtn.setOnClickListener(v -> enterStreamMode());
+        mStartBtn.setOnClickListener(v -> {
+            if (mSetupBusy) return;
+            if (mDaemonConnected && mHostInfoReady) {
+                enterStreamMode();
+            } else {
+                startOneClickSetup();
+            }
+        });
         LinearLayout.LayoutParams startLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 48));
         startLp.topMargin = Theme.dp(this, 10);
@@ -1193,10 +1264,106 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         refreshStartButtonState();
     }
 
+    private void commitPs5IpFromField() {
+        if (mPs5IpEdit == null) return;
+        String val = mPs5IpEdit.getText().toString().trim();
+        if (!val.isEmpty() && !val.equals(mPs5Ip)) {
+            mPs5Ip = val;
+            savePrefs();
+        }
+    }
+
+    private void hideKeyboard(View v) {
+        if (v == null) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+    }
+
+    private void startOneClickSetup() {
+        if (mSetupBusy) return;
+        commitPs5IpFromField();
+        hideKeyboard(mPs5IpEdit);
+        if (mLauncherRoot != null) mLauncherRoot.requestFocus();
+        mSetupBusy = true;
+        mSetupStatusMsg = "Starting one-click setup...";
+        refreshStartButtonState();
+
+        OneClickSetup.runFullSetup(this, mPs5Ip, () -> mDaemonConnected && mHostInfoReady,
+                new OneClickSetup.Callback() {
+                    @Override
+                    public void onProgress(String message) {
+                        mSetupStatusMsg = message;
+                        if (mStartHint != null) {
+                            mStartHint.setText(message);
+                            mStartHint.setTextColor(Theme.COOL_MUTED);
+                        }
+                        DirectBridge.nativeQueryHostInfo();
+                    }
+
+                    @Override
+                    public void onPs5IpFound(String ip) {
+                        mPs5Ip = ip;
+                        if (mPs5IpEdit != null) mPs5IpEdit.setText(ip);
+                        savePrefs();
+                    }
+
+                    @Override
+                    public void onFinished(boolean readyForStream, String summary) {
+                        mSetupBusy = false;
+                        mSetupStatusMsg = readyForStream ? null : summary;
+                        DirectBridge.nativeQueryHostInfo();
+                        pollTelemetry();
+                        refreshStartButtonState();
+                        if (readyForStream && !mInStream) {
+                            enterStreamMode();
+                        }
+                    }
+                });
+    }
+
+    private void startSendElfOnly() {
+        if (mSetupBusy) return;
+        commitPs5IpFromField();
+        hideKeyboard(mPs5IpEdit);
+        if (mLauncherRoot != null) mLauncherRoot.requestFocus();
+        mSetupBusy = true;
+        mSetupStatusMsg = "Sending ELF to PS5...";
+        refreshStartButtonState();
+
+        OneClickSetup.sendElfOnly(this, mPs5Ip, () -> mDaemonConnected && mHostInfoReady,
+                new OneClickSetup.Callback() {
+                    @Override
+                    public void onProgress(String message) {
+                        mSetupStatusMsg = message;
+                        if (mStartHint != null) {
+                            mStartHint.setText(message);
+                            mStartHint.setTextColor(Theme.COOL_MUTED);
+                        }
+                    }
+
+                    @Override
+                    public void onPs5IpFound(String ip) {
+                        mPs5Ip = ip;
+                        if (mPs5IpEdit != null) mPs5IpEdit.setText(ip);
+                        savePrefs();
+                    }
+
+                    @Override
+                    public void onFinished(boolean readyForStream, String summary) {
+                        mSetupBusy = false;
+                        mSetupStatusMsg = summary;
+                        DirectBridge.nativeQueryHostInfo();
+                        pollTelemetry();
+                        refreshStartButtonState();
+                    }
+                });
+    }
+
     private void refreshStartButtonState() {
         if (mStartBtn == null) return;
         boolean ready = mDaemonConnected && mHostInfoReady;
-        Theme.setEnabledAlpha(mStartBtn, ready);
+        Theme.setEnabledAlpha(mStartBtn, !mSetupBusy);
+        if (mSendElfBtn != null) Theme.setEnabledAlpha(mSendElfBtn, !mSetupBusy);
         if (mPadAdapterBtn != null) {
             Theme.setEnabledAlpha(mPadAdapterBtn, ready && mHidrawAvailable);
             if (mPadOnlyActive) {
@@ -1210,18 +1377,36 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 mPadAdapterBtn.setTextColor(Theme.CHALK_INK);
             }
         }
-        if (!mDaemonConnected) {
-            mStartBtn.setText("Start Display");
-            mStartHint.setText("Start ps5disp_direct_daemon on the tablet to connect over USB-C.");
-        } else if (!mHostInfoReady) {
-            mStartBtn.setText("Start Display");
-            mStartHint.setText("USB daemon online — waiting for ps5_direct_disp.elf on the PS5.");
-        } else if (mPadOnlyActive) {
-            mStartBtn.setText("Start Display");
-            mStartHint.setText("Pad Adapter active (<0.3 ms HID -> USB-C). Screen can sleep while playing on TV.");
-        } else if (mAutoCountdownSec <= 0) {
-            mStartBtn.setText("Start Display");
-            mStartHint.setText("Back gesture or 3-finger tap opens Quick Panel while streaming.");
+        if (mSetupBusy) {
+            mStartBtn.setText("Setting up...");
+            if (mSetupStatusMsg != null) {
+                mStartHint.setText(mSetupStatusMsg);
+                mStartHint.setTextColor(Theme.COOL_MUTED);
+            }
+            return;
+        }
+        if (ready) {
+            mSetupStatusMsg = null;
+            mStartHint.setTextColor(Theme.COOL_MUTED);
+            if (mPadOnlyActive) {
+                mStartBtn.setText("Start Display");
+                mStartHint.setText("Pad Adapter active (<0.3 ms HID -> USB-C). Screen can sleep while playing on TV.");
+            } else if (mAutoCountdownSec <= 0) {
+                mStartBtn.setText("Start Display");
+                mStartHint.setText("Back gesture or 3-finger tap opens Quick Panel while streaming.");
+            }
+        } else {
+            mStartBtn.setText("One-Click Setup & Start");
+            if (mSetupStatusMsg != null && !mSetupStatusMsg.isEmpty()) {
+                mStartHint.setText(mSetupStatusMsg);
+                mStartHint.setTextColor(Theme.AMBER_INK);
+            } else if (!mDaemonConnected) {
+                mStartHint.setText("Tap to start USB daemon, unlock 120 Hz, send PS5 ELF, and launch.");
+                mStartHint.setTextColor(Theme.COOL_MUTED);
+            } else {
+                mStartHint.setText("USB daemon online — tap to send ps5_direct_disp.elf and launch.");
+                mStartHint.setTextColor(Theme.COOL_MUTED);
+            }
         }
     }
 
@@ -1264,7 +1449,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             }
 
             mDaemonConnected = conn;
-            mHostInfoReady = (hi != null);
+            mHostInfoReady = conn && (hi != null);
+            if (!conn) {
+                mHidrawAvailable = false;
+                mHidrawGrabbed = false;
+                mPadOnlyActive = false;
+                mHidBatt = -1;
+            }
 
             // Stage 2: USB-C Link
             if (conn) {
@@ -1278,7 +1469,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             }
 
             // Stage 1: PS5 Console
-            if (hi != null) {
+            if (conn && hi != null) {
                 String fw = hi.optString("fw", "?");
                 String uname = hi.optString("user_name", "");
                 int hStream = hi.optInt("streaming", 0);
