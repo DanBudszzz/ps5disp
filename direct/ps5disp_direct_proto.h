@@ -101,6 +101,9 @@ struct ps5disp_direct_pad_output {
   uint8_t triggers[24]; /* PS5 ps_pad_output.triggers: [1..11]=L2, [12..22]=R2 */
 };
 
+/* DIRECT_OP_DAEMON_CFG flags */
+#define DIRECT_DCFG_FLAG_RUMBLE_PCT 0x01u
+
 struct ps5disp_direct_daemon_cfg {
   uint8_t hidraw_forward;
   uint8_t rumble_en;
@@ -108,7 +111,8 @@ struct ps5disp_direct_daemon_cfg {
   uint8_t triggers_en;
   uint8_t gyro_en;
   uint8_t grab_evdev;
-  uint8_t reserved[2];
+  uint8_t rumble_pct; /* 0..100 when (flags & DIRECT_DCFG_FLAG_RUMBLE_PCT) */
+  uint8_t flags;      /* DIRECT_DCFG_FLAG_* */
 };
 
 struct ps5disp_direct_stream_ctrl {
@@ -359,8 +363,8 @@ static inline void ps5disp_direct_encode_daemon_cfg(
   out[3] = c->triggers_en;
   out[4] = c->gyro_en;
   out[5] = c->grab_evdev;
-  out[6] = c->reserved[0];
-  out[7] = c->reserved[1];
+  out[6] = c->rumble_pct;
+  out[7] = c->flags;
 }
 
 static inline int ps5disp_direct_decode_daemon_cfg(
@@ -372,8 +376,8 @@ static inline int ps5disp_direct_decode_daemon_cfg(
   c->triggers_en = in[3];
   c->gyro_en = in[4];
   c->grab_evdev = in[5];
-  c->reserved[0] = in[6];
-  c->reserved[1] = in[7];
+  c->rumble_pct = in[6];
+  c->flags = in[7];
   return 0;
 }
 

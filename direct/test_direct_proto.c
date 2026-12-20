@@ -111,13 +111,14 @@ int main(void) {
         "output fields+triggers");
 
   /* 6b. DAEMON_CFG roundtrip */
-  struct ps5disp_direct_daemon_cfg dc_in = {1, 1, 1, 1, 0, 1, {0, 0}}, dc_out;
+  struct ps5disp_direct_daemon_cfg dc_in = {1, 1, 1, 1, 0, 1, 65, DIRECT_DCFG_FLAG_RUMBLE_PCT}, dc_out;
   uint8_t dbuf[PS5DISP_DIRECT_DAEMON_CFG_SIZE];
   ps5disp_direct_encode_daemon_cfg(dbuf, &dc_in);
   CHECK(ps5disp_direct_decode_daemon_cfg(dbuf, sizeof(dbuf) - 1, &dc_out) == -1, "dcfg short");
   CHECK(ps5disp_direct_decode_daemon_cfg(dbuf, sizeof(dbuf), &dc_out) == 0 &&
         dc_out.hidraw_forward == 1 && dc_out.triggers_en == 1 &&
-        dc_out.gyro_en == 0 && dc_out.grab_evdev == 1, "dcfg fields");
+        dc_out.gyro_en == 0 && dc_out.grab_evdev == 1 &&
+        dc_out.rumble_pct == 65 && dc_out.flags == DIRECT_DCFG_FLAG_RUMBLE_PCT, "dcfg fields");
 
   /* 7. STREAM_CTRL roundtrip */
   struct ps5disp_direct_stream_ctrl sc_in = {DIRECT_CTRL_START, 1, 4, 1, 80,

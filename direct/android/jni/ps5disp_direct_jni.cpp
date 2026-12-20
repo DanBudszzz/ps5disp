@@ -168,10 +168,8 @@ struct DirectState {
   std::atomic<ALooper *> vsync_looper{nullptr};
   AChoreographer *choreo = nullptr;
   std::atomic<bool> vsync_posted{false};
-  std::atomic<bool> vsync_valid{false};
   std::atomic<bool> vsync_logged{false};
-  std::atomic<int64_t> vsync_period_ns{8333333LL};
-  std::atomic<int64_t> vsync_present_ns{0};
+  FrontBufferVsyncClock vsync_clock;
   std::atomic<int64_t> vsync_lead_ns{4000000LL};
 
   /* Surface + Decoder lifecycle protected by codec_mu */
@@ -217,6 +215,7 @@ struct DirectState {
   double last_dec_p95 = 0.0;
   double last_pace_p95 = 0.0;
   double last_blit_avg = 0.0;
+  double last_fb_wait_avg = 0.0;
   std::string host_info_json = "null";
   std::string daemon_status_json = "null";
   std::vector<uint32_t> dec_samples_us;
@@ -494,7 +493,7 @@ static void enqueue_au(DirectState *st, QueuedAu &&au) {
 static void on_refresh_rate(int64_t vsync_period_ns, void *user_data) {
   auto *st = static_cast<DirectState *>(user_data);
   if (!st || vsync_period_ns <= 1000000LL || vsync_period_ns > 100000000LL) return;
-  st->vsync_period_ns.store(vsync_period_ns, std::memory_order_relaxed);
+  st->vsync_clock.period_ns.store(vsync_period_ns, std::memory_order_relaxed);
 }
 
 static void on_vsync_frame(const AChoreographerFrameCallbackData *data,
@@ -510,12 +509,12 @@ static void on_vsync_frame(const AChoreographerFrameCallbackData *data,
       int64_t lead = present - deadline;
       if (lead < 1500000LL) lead = 1500000LL;
       if (lead > 7500000LL) lead = 7500000LL;
-      st->vsync_present_ns.store(present, std::memory_order_relaxed);
+      st->vsync_clock.present_ns.store(present, std::memory_order_relaxed);
       st->vsync_lead_ns.store(lead, std::memory_order_relaxed);
-      st->vsync_valid.store(true, std::memory_order_release);
+      st->vsync_clock.valid.store(true, std::memory_order_release);
       if (!st->vsync_logged.exchange(true, std::memory_order_relaxed)) {
         LOGI("HW-VSYNC locked: period=%.2f ms lead=%.2f ms timelines=%zu",
-             static_cast<double>(st->vsync_period_ns.load(std::memory_order_relaxed)) * 1e-6,
+             static_cast<double>(st->vsync_clock.period_ns.load(std::memory_order_relaxed)) * 1e-6,
              static_cast<double>(lead) * 1e-6, len);
       }
     }
@@ -701,12 +700,12 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
       int64_t pace_stamp_ns = now_ns;
       if (!st->front_buffer_active.load(std::memory_order_relaxed) &&
           st->smooth_pacing.load(std::memory_order_relaxed)) {
-        if (st->vsync_valid.load(std::memory_order_acquire)) {
+        if (st->vsync_clock.valid.load(std::memory_order_acquire)) {
           next_pts_ns = 0;
-          int64_t P = st->vsync_period_ns.load(std::memory_order_relaxed);
+          int64_t P = st->vsync_clock.period_ns.load(std::memory_order_relaxed);
           if (P < 4000000LL || P > 34000000LL) P = 8333333LL;
           int64_t frame_step = (P < 11000000LL) ? (2 * P) : P;
-          int64_t v_ref = st->vsync_present_ns.load(std::memory_order_relaxed);
+          int64_t v_ref = st->vsync_clock.present_ns.load(std::memory_order_relaxed);
           int64_t lead = st->vsync_lead_ns.load(std::memory_order_relaxed);
           int64_t min_present = now_ns + 500000LL + (lead / 2);
           int64_t v_earliest = v_ref;
@@ -852,7 +851,7 @@ static bool configure_decoder(DirectState *st, bool is_hevc, bool is_hdr, uint32
   bool fb_on = false;
   if (want_fb) {
     auto fbr = std::make_unique<FrontBufferRenderer>();
-    if (fbr->init(st->window, static_cast<int>(w), static_cast<int>(h))) {
+    if (fbr->init(st->window, static_cast<int>(w), static_cast<int>(h), &st->vsync_clock)) {
       target_win = fbr->getInputWindow();
       st->fb_renderer = std::move(fbr);
       fb_on = true;
@@ -1182,6 +1181,7 @@ static void net_loop(DirectState *st) {
         double dec_avg = 0.0, dec_p95 = 0.0, pace_p95 = 0.0, hold_avg = 0.0;
         st->compute_stats(&dec_avg, &dec_p95, &pace_p95, &hold_avg);
         double blit_avg = 0.0;
+        double fb_wait_avg = 0.0;
         std::string cimpl;
         bool fb_act = false;
         bool hdr_act = false;
@@ -1190,7 +1190,10 @@ static void net_loop(DirectState *st) {
           cimpl = st->codec_impl;
           fb_act = st->front_buffer_active.load(std::memory_order_relaxed);
           hdr_act = st->cfg_hdr;
-          if (st->fb_renderer) blit_avg = st->fb_renderer->consumeBlitAvgMs();
+          if (st->fb_renderer) {
+            blit_avg = st->fb_renderer->consumeBlitAvgMs();
+            fb_wait_avg = st->fb_renderer->consumePhaseWaitAvgMs();
+          }
         }
         {
           std::lock_guard<std::mutex> lk(st->stat_mu);
@@ -1200,6 +1203,7 @@ static void net_loop(DirectState *st) {
           st->last_dec_p95 = dec_p95;
           st->last_pace_p95 = pace_p95;
           st->last_blit_avg = blit_avg;
+          st->last_fb_wait_avg = fb_wait_avg;
         }
         if (st->streaming.load(std::memory_order_relaxed)) {
           double rtt_ms = static_cast<double>(
@@ -1207,10 +1211,10 @@ static void net_loop(DirectState *st) {
                           1e-3;
           const char *cname = st->cfg_hevc ? (hdr_act ? "HEVC10" : "HEVC") : "H264";
           LOGI("%s %ux%u [%s] | %.1f fps | %.2f Mbps | dec=%.2f/%.2f ms (avg/p95) | "
-               "pace_p95=%.2f ms | hold=%.2f ms | fb=%d blit=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
+               "pace_p95=%.2f ms | hold=%.2f ms | fb=%d blit=%.2f ms wait=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
                cname, st->cfg_w, st->cfg_h,
                cimpl.c_str(), fps, mbps, dec_avg, dec_p95, pace_p95, hold_avg,
-               fb_act ? 1 : 0, blit_avg, rtt_ms,
+               fb_act ? 1 : 0, blit_avg, fb_wait_avg, rtt_ms,
                static_cast<unsigned long long>(st->audio_cbs.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->drops.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->pad_tx.load(std::memory_order_relaxed)));
@@ -1456,7 +1460,8 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetFrontBuffer(JNIEnv * /*env*/,
 extern "C" JNIEXPORT void JNICALL
 Java_com_ps5disp_direct_DirectBridge_nativeSetDaemonCfg(
     JNIEnv * /*env*/, jclass /*cls*/, jboolean hidrawForward, jboolean rumble,
-    jboolean lightbar, jboolean triggers, jboolean gyro, jboolean grabEvdev) {
+    jboolean lightbar, jboolean triggers, jboolean gyro, jboolean grabEvdev,
+    jint rumblePct) {
   std::lock_guard<std::mutex> lk(g_mu);
   if (!g_st) return;
   struct ps5disp_direct_daemon_cfg dc;
@@ -1466,15 +1471,15 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetDaemonCfg(
   dc.triggers_en = triggers ? 1 : 0;
   dc.gyro_en = gyro ? 1 : 0;
   dc.grab_evdev = grabEvdev ? 1 : 0;
-  dc.reserved[0] = 0;
-  dc.reserved[1] = 0;
+  dc.rumble_pct = static_cast<uint8_t>(std::clamp(static_cast<int>(rumblePct), 0, 100));
+  dc.flags = DIRECT_DCFG_FLAG_RUMBLE_PCT;
   uint8_t buf[PS5DISP_DIRECT_DAEMON_CFG_SIZE];
   ps5disp_direct_encode_daemon_cfg(buf, &dc);
   send_record_locked(g_st, DIRECT_OP_DAEMON_CFG, 0,
                      g_st->seq_ctrl.fetch_add(1, std::memory_order_relaxed) + 1,
                      0, mono_us(), buf, sizeof(buf));
-  LOGI("DaemonCfg fwd=%d rumble=%d light=%d trig=%d gyro=%d grab=%d",
-       dc.hidraw_forward, dc.rumble_en, dc.lightbar_en,
+  LOGI("DaemonCfg fwd=%d rumble=%d(%u%%) light=%d trig=%d gyro=%d grab=%d",
+       dc.hidraw_forward, dc.rumble_en, dc.rumble_pct, dc.lightbar_en,
        dc.triggers_en, dc.gyro_en, dc.grab_evdev);
 }
 
@@ -1544,7 +1549,7 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
                                                             jclass /*cls*/) {
   std::lock_guard<std::mutex> lk(g_mu);
   if (!g_st) return env->NewStringUTF("{\"connected\":false,\"host_info\":null}");
-  double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0, pp95 = 0.0, blit_avg = 0.0;
+  double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0, pp95 = 0.0, blit_avg = 0.0, fb_wait_avg = 0.0;
   std::string hinfo, dstat, cimpl;
   bool hdr_act = false, fb_act = false;
   {
@@ -1555,6 +1560,7 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
     dp95 = g_st->last_dec_p95;
     pp95 = g_st->last_pace_p95;
     blit_avg = g_st->last_blit_avg;
+    fb_wait_avg = g_st->last_fb_wait_avg;
     hinfo = g_st->host_info_json;
     dstat = g_st->daemon_status_json;
   }
@@ -1565,12 +1571,12 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
     fb_act = g_st->front_buffer_active.load(std::memory_order_relaxed);
   }
   double rtt = static_cast<double>(g_st->last_rtt_us.load(std::memory_order_relaxed)) * 1e-3;
-  char buf[2800];
+  char buf[2900];
   std::snprintf(
       buf, sizeof(buf),
       "{\"connected\":%s,\"streaming\":%s,\"usb_rtt_ms\":%.2f,\"codec\":\"%s\","
       "\"codec_impl\":\"%s\",\"smooth_pacing\":%s,\"hdr\":%s,\"front_buffer\":%s,"
-      "\"blit_avg_ms\":%.2f,\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
+      "\"blit_avg_ms\":%.2f,\"fb_wait_avg_ms\":%.2f,\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
       "\"dec_avg_ms\":%.2f,\"dec_p95_ms\":%.2f,\"pace_p95_ms\":%.2f,"
       "\"audio_cb\":%llu,\"drops\":%llu,\"pad_tx\":%llu,"
       "\"host_info\":%s,\"daemon_status\":%s}",
@@ -1578,7 +1584,7 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
       g_st->streaming.load(std::memory_order_relaxed) ? "true" : "false",
       rtt, g_st->cfg_hevc ? "HEVC" : "H.264", cimpl.c_str(),
       g_st->smooth_pacing.load(std::memory_order_relaxed) ? "true" : "false",
-      hdr_act ? "true" : "false", fb_act ? "true" : "false", blit_avg,
+      hdr_act ? "true" : "false", fb_act ? "true" : "false", blit_avg, fb_wait_avg,
       g_st->cfg_w, g_st->cfg_h, fps, mbps, davg, dp95, pp95,
       static_cast<unsigned long long>(g_st->audio_cbs.load(std::memory_order_relaxed)),
       static_cast<unsigned long long>(g_st->drops.load(std::memory_order_relaxed)),

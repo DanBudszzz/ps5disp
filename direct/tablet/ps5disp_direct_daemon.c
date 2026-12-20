@@ -514,6 +514,12 @@ struct direct_daemon {
   uint64_t usb_errs;
 };
 
+static int daemon_effective_rumble_pct(const struct ps5disp_direct_daemon_cfg *c) {
+  if (!c) return 100;
+  if (!(c->flags & DIRECT_DCFG_FLAG_RUMBLE_PCT)) return 100;
+  return c->rumble_pct > 100u ? 100 : (int)c->rumble_pct;
+}
+
 static void client_queue_bytes(struct direct_daemon *d, const uint8_t *data,
                                size_t len, int is_critical);
 
@@ -523,7 +529,8 @@ static void send_daemon_status(struct direct_daemon *d) {
   int n = snprintf(
       json, sizeof(json),
       "{\"hidraw\":%d,\"grabbed\":%d,\"bt\":%d,\"vid\":%u,\"pid\":%u,"
-      "\"batt\":%d,\"pad_only\":%d,\"usb_en\":%d,\"hid_tx\":%llu,\"hid_out\":%llu,"
+      "\"batt\":%d,\"pad_only\":%d,\"usb_en\":%d,\"rumble_pct\":%d,\"triggers_en\":%d,"
+      "\"hid_tx\":%llu,\"hid_out\":%llu,"
       "\"name\":\"%s\"}",
       d->ds.hid_fd >= 0 ? 1 : 0,
       d->ds.grabbed ? 1 : 0,
@@ -533,6 +540,8 @@ static void send_daemon_status(struct direct_daemon *d) {
       d->ds.batt_pct,
       d->pad_only_mode ? 1 : 0,
       d->usb_enabled ? 1 : 0,
+      daemon_effective_rumble_pct(&d->cfg),
+      d->cfg.triggers_en ? 1 : 0,
       (unsigned long long)d->ds.tx_reports,
       (unsigned long long)d->ds.out_reports,
       d->ds.name[0] ? d->ds.name : "");
@@ -584,6 +593,7 @@ static void client_close(struct direct_daemon *d) {
   silicon_tune_set_streaming(&d->stune, 0);
   if (!d->pad_only_mode) {
     ds_hidraw_stop_rumble(&d->ds);
+    ds_hidraw_clear_triggers(&d->ds);
     d->cfg.hidraw_forward = 0;
     ds_hidraw_set_grab(&d->ds, 0);
   }
@@ -681,7 +691,8 @@ static void handle_usb_rx(struct direct_daemon *d, struct ffs_aio *aio,
                          buf + off + PS5DISP_DIRECT_HDR_SIZE,
                          h.payload_len, &po) == 0);
       if (d->ds.hid_fd >= 0 && d->cfg.hidraw_forward && decoded) {
-        ds_hidraw_send_output(&d->ds, &po, d->cfg.rumble_en,
+        int pct = daemon_effective_rumble_pct(&d->cfg);
+        ds_hidraw_send_output(&d->ds, &po, d->cfg.rumble_en, pct,
                               d->cfg.lightbar_en, d->cfg.triggers_en);
       } else {
         if (d->ds.hid_fd >= 0 && d->ds.rumble_active && decoded &&
@@ -743,6 +754,7 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
             silicon_tune_set_streaming(&d->stune, 0);
             if (sc.action == DIRECT_CTRL_STOP) {
               ds_hidraw_stop_rumble(&d->ds);
+              ds_hidraw_clear_triggers(&d->ds);
             }
           }
         }
@@ -755,13 +767,21 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
       if (ps5disp_direct_decode_daemon_cfg(pl, h.payload_len, &dc) == 0) {
         uint8_t prev_fwd = d->cfg.hidraw_forward;
         uint8_t prev_rumble = d->cfg.rumble_en;
+        int prev_pct = daemon_effective_rumble_pct(&d->cfg);
+        uint8_t prev_trig = d->cfg.triggers_en;
         d->cfg = dc;
-        if ((prev_fwd && !dc.hidraw_forward) || (prev_rumble && !dc.rumble_en)) {
+        int new_pct = daemon_effective_rumble_pct(&d->cfg);
+        if ((prev_fwd && !dc.hidraw_forward) ||
+            (prev_rumble && !dc.rumble_en) ||
+            (prev_pct > 0 && new_pct == 0)) {
           ds_hidraw_stop_rumble(&d->ds);
         }
+        if ((prev_fwd && !dc.hidraw_forward) || (prev_trig && !dc.triggers_en)) {
+          ds_hidraw_clear_triggers(&d->ds);
+        }
         ds_hidraw_set_grab(&d->ds, dc.hidraw_forward && dc.grab_evdev);
-        LOG("daemon cfg: fwd=%u grab=%u rumble=%u light=%u trig=%u gyro=%u",
-            dc.hidraw_forward, dc.grab_evdev, dc.rumble_en,
+        LOG("daemon cfg: fwd=%u grab=%u rumble=%u(%d%%) light=%u trig=%u gyro=%u",
+            dc.hidraw_forward, dc.grab_evdev, dc.rumble_en, new_pct,
             dc.lightbar_en, dc.triggers_en, dc.gyro_en);
         send_daemon_status(d);
       }
@@ -800,8 +820,10 @@ static int run_worker(void *ctx, int notify_fd) {
   d.client_fd = -1;
   ds_hidraw_init(&d.ds);
   d.cfg.rumble_en = 1;
+  d.cfg.rumble_pct = 100;
+  d.cfg.flags = DIRECT_DCFG_FLAG_RUMBLE_PCT;
   d.cfg.lightbar_en = 1;
-  d.cfg.triggers_en = 1;
+  d.cfg.triggers_en = 0;
   d.cfg.grab_evdev = 1;
   d.tx_ring = malloc(CLIENT_TX_RING_CAP);
   if (!d.tx_ring) {
@@ -950,6 +972,7 @@ static int run_worker(void *ctx, int notify_fd) {
         }
       } else if (!ep0_st.enabled && prev_en && rx_armed) {
         ds_hidraw_stop_rumble(&d.ds);
+        ds_hidraw_clear_triggers(&d.ds);
         ffs_aio_cancel_all(&aio);
         rx_armed = 0;
         LOG("USB disabled; waiting for host");

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -33,6 +34,7 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -58,6 +60,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private int mBitrateMbps = 70;
     private boolean mAudioEnable = true;
     private boolean mRumbleEnable = true;
+    private int mRumbleStrength = 100;
+    private boolean mTriggersEnable = false;
     private boolean mLightbarEnable = true;
     private boolean mGyroEnable = false;
     private boolean mHudOnStart = true;
@@ -125,9 +129,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private TextView[] mBitrateBtns = new TextView[5];
     private LinearLayout mProfileRow;
 
+    private static final class ToggleChip {
+        final View view;
+        private final boolean[] state;
+        private final Runnable apply;
+        ToggleChip(View view, boolean[] state, Runnable apply) {
+            this.view = view;
+            this.state = state;
+            this.apply = apply;
+        }
+        void setChecked(boolean v) {
+            state[0] = v;
+            apply.run();
+        }
+    }
+
+    // Launcher dynamic views
+    private ToggleChip mChipRumble, mChipTriggers, mChipLightbar, mChipGyro, mChipSmooth, mChipFb;
+    private LinearLayout mLauncherRumbleRow, mQpRumbleRow;
+    private SeekBar mLauncherRumbleSeek, mQpRumbleSeek;
+    private TextView mLauncherRumblePct, mQpRumblePct;
+    private boolean mUpdatingRumbleSeek = false;
+
     // Quick panel dynamic views
     private TextView mQpStatsLine;
-    private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn, mQpFbBtn;
+    private TextView mQpHudBtn, mQpRumbleBtn, mQpTrigBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn, mQpFbBtn;
     private TextView[] mQpBrBtns = new TextView[3];
     private final int[] mQpBrVals = new int[]{40, 60, 70};
 
@@ -178,6 +204,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
         mPad = new DualSenseController(this, this);
         mPad.setRumbleEnabled(mRumbleEnable);
+        mPad.setRumbleStrength(mRumbleStrength);
         mPad.setLightbarEnabled(mLightbarEnable);
         mPad.setGyroEnabled(mGyroEnable);
 
@@ -202,6 +229,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         if (mBitrateMbps > 85 || mBitrateMbps < 40) mBitrateMbps = 70;
         mAudioEnable = mPrefs.getBoolean("audio_enable", true);
         mRumbleEnable = mPrefs.getBoolean("rumble_enable", true);
+        mRumbleStrength = Math.max(0, Math.min(100, mPrefs.getInt("rumble_strength", 100)));
+        mTriggersEnable = mPrefs.getBoolean("triggers_enable", false);
         mLightbarEnable = mPrefs.getBoolean("lightbar_enable", true);
         mGyroEnable = mPrefs.getBoolean("gyro_enable", false);
         mHudOnStart = mPrefs.getBoolean("hud_on_start", true);
@@ -232,6 +261,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 .putInt("bitrate_mbps", mBitrateMbps)
                 .putBoolean("audio_enable", mAudioEnable)
                 .putBoolean("rumble_enable", mRumbleEnable)
+                .putInt("rumble_strength", mRumbleStrength)
+                .putBoolean("triggers_enable", mTriggersEnable)
                 .putBoolean("lightbar_enable", mLightbarEnable)
                 .putBoolean("gyro_enable", mGyroEnable)
                 .putBoolean("hud_on_start", mHudOnStart)
@@ -511,12 +542,45 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         left.addView(leftHdr);
 
         mPadViz = new DualSenseVisualizerView(this);
-        mPadViz.setMinimumHeight(Theme.dp(this, 190));
+        mPadViz.setMinimumHeight(Theme.dp(this, 160));
         LinearLayout.LayoutParams vizLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        vizLp.topMargin = Theme.dp(this, 8);
-        vizLp.bottomMargin = Theme.dp(this, 10);
+        vizLp.topMargin = Theme.dp(this, 6);
+        vizLp.bottomMargin = Theme.dp(this, 8);
         left.addView(mPadViz, vizLp);
+
+        // Rumble Strength slider row
+        mLauncherRumbleRow = new LinearLayout(this);
+        mLauncherRumbleRow.setOrientation(LinearLayout.HORIZONTAL);
+        mLauncherRumbleRow.setGravity(Gravity.CENTER_VERTICAL);
+        mLauncherRumbleRow.setBackground(Theme.box(Theme.SLATE_CONTROL, Theme.RULE_STRONG,
+                Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
+        mLauncherRumbleRow.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 12), 0);
+        TextView rsLabel = new TextView(this);
+        rsLabel.setText("Rumble Strength");
+        rsLabel.setTextColor(Theme.COOL_MUTED);
+        rsLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        rsLabel.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        mLauncherRumbleRow.addView(rsLabel);
+        mLauncherRumbleSeek = makeRumbleSeekBar();
+        LinearLayout.LayoutParams rskLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rskLp.leftMargin = Theme.dp(this, 10);
+        rskLp.rightMargin = Theme.dp(this, 8);
+        mLauncherRumbleRow.addView(mLauncherRumbleSeek, rskLp);
+        mLauncherRumblePct = new TextView(this);
+        mLauncherRumblePct.setText(mRumbleStrength + "%");
+        mLauncherRumblePct.setTextColor(Theme.CHALK_INK);
+        mLauncherRumblePct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        mLauncherRumblePct.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        mLauncherRumblePct.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        Theme.styleMono(mLauncherRumblePct);
+        mLauncherRumbleRow.addView(mLauncherRumblePct, new LinearLayout.LayoutParams(
+                Theme.dp(this, 44), ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams rsrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 44));
+        rsrLp.bottomMargin = Theme.dp(this, 8);
+        left.addView(mLauncherRumbleRow, rsrLp);
 
         // Action row: Test Rumble + Pad Adapter + Auto-Connect toggle chip
         LinearLayout actRow = new LinearLayout(this);
@@ -651,16 +715,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         bnLp.topMargin = Theme.dp(this, 4);
         right.addView(brNote, bnLp);
 
-        // 2-column high-contrast toggle chip grid (keeps all controls >=48dp & above fold)
+        // 3x3 compact high-contrast toggle chip grid (keeps all controls >=44dp & above fold)
         right.addView(makeFieldLabel("Audio & Haptics"));
         LinearLayout togRow1 = new LinearLayout(this);
         togRow1.setOrientation(LinearLayout.HORIZONTAL);
-        togRow1.addView(makeToggleChip("PCM Audio", mAudioEnable, c -> {
-            mAudioEnable = c; savePrefs();
-        }), chipLeftLp());
-        togRow1.addView(makeToggleChip("Rumble", mRumbleEnable, c -> {
-            mRumbleEnable = c; mPad.setRumbleEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
-        }), chipRightLp());
+        mChipRumble = makeToggleChipObj("Rumble", mRumbleEnable, c -> {
+            mRumbleEnable = c;
+            mPad.setRumbleEnabled(c);
+            savePrefs();
+            pushDaemonCfg();
+            syncRumbleSliderUi();
+            refreshQuickPanelState();
+        });
+        mChipTriggers = makeToggleChipObj("Triggers", mTriggersEnable, c -> {
+            mTriggersEnable = c;
+            savePrefs();
+            pushDaemonCfg();
+            refreshQuickPanelState();
+        });
+        mChipLightbar = makeToggleChipObj("Lightbar", mLightbarEnable, c -> {
+            mLightbarEnable = c;
+            mPad.setLightbarEnabled(c);
+            savePrefs();
+            pushDaemonCfg();
+            refreshQuickPanelState();
+        });
+        togRow1.addView(mChipRumble.view, chipTriLp(0));
+        togRow1.addView(mChipTriggers.view, chipTriLp(1));
+        togRow1.addView(mChipLightbar.view, chipTriLp(2));
         right.addView(togRow1);
 
         LinearLayout togRow2 = new LinearLayout(this);
@@ -668,12 +750,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         LinearLayout.LayoutParams tr2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tr2Lp.topMargin = Theme.dp(this, 6);
-        togRow2.addView(makeToggleChip("Lightbar Sync", mLightbarEnable, c -> {
-            mLightbarEnable = c; mPad.setLightbarEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
-        }), chipLeftLp());
-        togRow2.addView(makeToggleChip("Gyro Motion", mGyroEnable, c -> {
-            mGyroEnable = c; mPad.setGyroEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
-        }), chipRightLp());
+        mChipGyro = makeToggleChipObj("Gyro", mGyroEnable, c -> {
+            mGyroEnable = c;
+            mPad.setGyroEnabled(c);
+            savePrefs();
+            pushDaemonCfg();
+            refreshQuickPanelState();
+        });
+        togRow2.addView(makeToggleChip("Audio", mAudioEnable, c -> {
+            mAudioEnable = c; savePrefs();
+        }), chipTriLp(0));
+        togRow2.addView(mChipGyro.view, chipTriLp(1));
+        togRow2.addView(makeToggleChip("HUD", mHudOnStart, c -> {
+            mHudOnStart = c; savePrefs();
+        }), chipTriLp(2));
         right.addView(togRow2, tr2Lp);
 
         LinearLayout togRow3 = new LinearLayout(this);
@@ -681,33 +771,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         LinearLayout.LayoutParams tr3Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tr3Lp.topMargin = Theme.dp(this, 6);
-        togRow3.addView(makeToggleChip("Telemetry HUD", mHudOnStart, c -> {
-            mHudOnStart = c; savePrefs();
-        }), chipLeftLp());
-        togRow3.addView(makeToggleChip("Smooth Pacing", mSmoothPacing, c -> {
+        mChipSmooth = makeToggleChipObj("Smooth", mSmoothPacing, c -> {
             mSmoothPacing = c;
             DirectBridge.nativeSetSmoothPacing(c);
             savePrefs();
             refreshQuickPanelState();
-        }), chipRightLp());
-        right.addView(togRow3, tr3Lp);
-
-        LinearLayout togRow4 = new LinearLayout(this);
-        togRow4.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams tr4Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tr4Lp.topMargin = Theme.dp(this, 6);
-        togRow4.addView(makeToggleChip("HDR10 (10-bit)", mHdrEnable, c -> {
-            mHdrEnable = c;
-            savePrefs();
-        }), chipLeftLp());
-        togRow4.addView(makeToggleChip("Front-Buffer", mFrontBuffer, c -> {
+        });
+        mChipFb = makeToggleChipObj("Front-Buf", mFrontBuffer, c -> {
             mFrontBuffer = c;
             DirectBridge.nativeSetFrontBuffer(c);
             savePrefs();
             refreshQuickPanelState();
-        }), chipRightLp());
-        right.addView(togRow4, tr4Lp);
+        });
+        togRow3.addView(mChipSmooth.view, chipTriLp(0));
+        togRow3.addView(makeToggleChip("HDR10", mHdrEnable, c -> {
+            mHdrEnable = c;
+            savePrefs();
+        }), chipTriLp(1));
+        togRow3.addView(mChipFb.view, chipTriLp(2));
+        right.addView(togRow3, tr3Lp);
+
+        syncRumbleSliderUi();
 
         // PS5 Profile row
         right.addView(makeFieldLabel("PS5 Controller Profile"));
@@ -865,32 +949,100 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         return lp;
     }
 
+    private LinearLayout.LayoutParams chipTriLp(int pos) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f);
+        if (pos == 0) lp.rightMargin = Theme.dp(this, 3);
+        else if (pos == 1) {
+            lp.leftMargin = Theme.dp(this, 2);
+            lp.rightMargin = Theme.dp(this, 2);
+        } else {
+            lp.leftMargin = Theme.dp(this, 3);
+        }
+        return lp;
+    }
+
+    private SeekBar makeRumbleSeekBar() {
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(100);
+        sb.setProgress(mRumbleStrength);
+        sb.setSplitTrack(false);
+        sb.setProgressTintList(ColorStateList.valueOf(Theme.SIGNAL_COBALT));
+        sb.setThumbTintList(ColorStateList.valueOf(Theme.SIGNAL_COBALT));
+        sb.setProgressBackgroundTintList(ColorStateList.valueOf(Theme.RULE_STRONG));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (mUpdatingRumbleSeek || !fromUser) return;
+                applyRumbleStrength(progress, true);
+            }
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                applyRumbleStrength(seekBar.getProgress(), true);
+            }
+        });
+        return sb;
+    }
+
+    private void applyRumbleStrength(int pct, boolean fromUser) {
+        int clamped = Math.max(0, Math.min(100, pct));
+        mRumbleStrength = clamped;
+        if (fromUser && clamped > 0 && !mRumbleEnable) {
+            mRumbleEnable = true;
+            mPad.setRumbleEnabled(true);
+            if (mChipRumble != null) mChipRumble.setChecked(true);
+        }
+        mPad.setRumbleStrength(clamped);
+        savePrefs();
+        pushDaemonCfg();
+        syncRumbleSliderUi();
+        refreshQuickPanelState();
+    }
+
+    private void syncRumbleSliderUi() {
+        mUpdatingRumbleSeek = true;
+        String pctText = mRumbleStrength + "%";
+        float alpha = mRumbleEnable ? 1.0f : 0.55f;
+        if (mLauncherRumbleSeek != null) mLauncherRumbleSeek.setProgress(mRumbleStrength);
+        if (mLauncherRumblePct != null) mLauncherRumblePct.setText(pctText);
+        if (mLauncherRumbleRow != null) mLauncherRumbleRow.setAlpha(alpha);
+        if (mQpRumbleSeek != null) mQpRumbleSeek.setProgress(mRumbleStrength);
+        if (mQpRumblePct != null) mQpRumblePct.setText(pctText);
+        if (mQpRumbleRow != null) mQpRumbleRow.setAlpha(alpha);
+        mUpdatingRumbleSeek = false;
+    }
+
     private View makeToggleChip(String label, boolean initial, BoolConsumer onChange) {
+        return makeToggleChipObj(label, initial, onChange).view;
+    }
+
+    private ToggleChip makeToggleChipObj(String label, boolean initial, BoolConsumer onChange) {
         final boolean[] state = new boolean[]{initial};
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 10), 0);
+        row.setPadding(Theme.dp(this, 8), 0, Theme.dp(this, 6), 0);
         row.setFocusable(true);
         row.setClickable(true);
         row.setMinimumHeight(Theme.dp(this, 44));
 
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         tv.setSingleLine(true);
         tv.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView badge = new TextView(this);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         badge.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         Theme.styleMono(badge);
-        badge.setPadding(Theme.dp(this, 7), Theme.dp(this, 2), Theme.dp(this, 7), Theme.dp(this, 2));
+        badge.setPadding(Theme.dp(this, 5), Theme.dp(this, 2), Theme.dp(this, 5), Theme.dp(this, 2));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.leftMargin = Theme.dp(this, 6);
+        blp.leftMargin = Theme.dp(this, 4);
         row.addView(badge, blp);
 
         Runnable apply = () -> {
@@ -918,7 +1070,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             apply.run();
             onChange.accept(state[0]);
         });
-        return row;
+        return new ToggleChip(row, state, apply);
     }
 
     private void refreshSegs() {
@@ -1086,13 +1238,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mQpRumbleBtn.setOnClickListener(v -> {
             mRumbleEnable = !mRumbleEnable;
             mPad.setRumbleEnabled(mRumbleEnable);
+            if (mChipRumble != null) mChipRumble.setChecked(mRumbleEnable);
             savePrefs();
+            pushDaemonCfg();
+            syncRumbleSliderUi();
             refreshQuickPanelState();
         });
-        LinearLayout.LayoutParams trLp1 = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
+        LinearLayout.LayoutParams trLp1 = new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f);
         trLp1.rightMargin = Theme.dp(this, 6);
         tRow1.addView(mQpHudBtn, trLp1);
-        tRow1.addView(mQpRumbleBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+        tRow1.addView(mQpRumbleBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f));
         mQuickPanel.addView(tRow1);
 
         LinearLayout tRow2 = new LinearLayout(this);
@@ -1100,53 +1255,96 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         LinearLayout.LayoutParams tRow2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tRow2Lp.topMargin = Theme.dp(this, 6);
+        mQpTrigBtn = makeSecondaryButton("Triggers");
+        mQpTrigBtn.setOnClickListener(v -> {
+            mTriggersEnable = !mTriggersEnable;
+            if (mChipTriggers != null) mChipTriggers.setChecked(mTriggersEnable);
+            savePrefs();
+            pushDaemonCfg();
+            refreshQuickPanelState();
+        });
         mQpLightBtn = makeSecondaryButton("Lightbar");
         mQpLightBtn.setOnClickListener(v -> {
             mLightbarEnable = !mLightbarEnable;
             mPad.setLightbarEnabled(mLightbarEnable);
+            if (mChipLightbar != null) mChipLightbar.setChecked(mLightbarEnable);
             savePrefs();
+            pushDaemonCfg();
             refreshQuickPanelState();
         });
+        LinearLayout.LayoutParams trLp2 = new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f);
+        trLp2.rightMargin = Theme.dp(this, 6);
+        tRow2.addView(mQpTrigBtn, trLp2);
+        tRow2.addView(mQpLightBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f));
+        mQuickPanel.addView(tRow2, tRow2Lp);
+
+        LinearLayout tRow3 = new LinearLayout(this);
+        tRow3.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tRow3Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tRow3Lp.topMargin = Theme.dp(this, 6);
         mQpGyroBtn = makeSecondaryButton("Gyro");
         mQpGyroBtn.setOnClickListener(v -> {
             mGyroEnable = !mGyroEnable;
             mPad.setGyroEnabled(mGyroEnable);
+            if (mChipGyro != null) mChipGyro.setChecked(mGyroEnable);
             savePrefs();
+            pushDaemonCfg();
             refreshQuickPanelState();
         });
-        LinearLayout.LayoutParams trLp2 = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
-        trLp2.rightMargin = Theme.dp(this, 6);
-        tRow2.addView(mQpLightBtn, trLp2);
-        tRow2.addView(mQpGyroBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
-        mQuickPanel.addView(tRow2, tRow2Lp);
-
-        mQpSmoothBtn = makeSecondaryButton("Smooth Pacing");
+        mQpSmoothBtn = makeSecondaryButton("Smooth Pace");
         mQpSmoothBtn.setOnClickListener(v -> {
             mSmoothPacing = !mSmoothPacing;
             DirectBridge.nativeSetSmoothPacing(mSmoothPacing);
+            if (mChipSmooth != null) mChipSmooth.setChecked(mSmoothPacing);
             savePrefs();
             refreshQuickPanelState();
         });
+        LinearLayout.LayoutParams trLp3 = new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f);
+        trLp3.rightMargin = Theme.dp(this, 6);
+        tRow3.addView(mQpGyroBtn, trLp3);
+        tRow3.addView(mQpSmoothBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 42), 1f));
+        mQuickPanel.addView(tRow3, tRow3Lp);
+
         mQpFbBtn = makeSecondaryButton("Front-Buffer");
         mQpFbBtn.setOnClickListener(v -> {
             mFrontBuffer = !mFrontBuffer;
             DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
+            if (mChipFb != null) mChipFb.setChecked(mFrontBuffer);
             savePrefs();
             refreshQuickPanelState();
             if (mInStream) {
                 recreateSurfaceView();
             }
         });
-        LinearLayout tRow3 = new LinearLayout(this);
-        tRow3.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams tRow3Lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tRow3Lp.topMargin = Theme.dp(this, 6);
-        LinearLayout.LayoutParams trLp3 = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
-        trLp3.rightMargin = Theme.dp(this, 6);
-        tRow3.addView(mQpSmoothBtn, trLp3);
-        tRow3.addView(mQpFbBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
-        mQuickPanel.addView(tRow3, tRow3Lp);
+        LinearLayout.LayoutParams trLp4 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 42));
+        trLp4.topMargin = Theme.dp(this, 6);
+        mQuickPanel.addView(mQpFbBtn, trLp4);
+
+        mQuickPanel.addView(makeFieldLabel("Rumble Strength"));
+        mQpRumbleRow = new LinearLayout(this);
+        mQpRumbleRow.setOrientation(LinearLayout.HORIZONTAL);
+        mQpRumbleRow.setGravity(Gravity.CENTER_VERTICAL);
+        mQpRumbleRow.setBackground(Theme.box(Theme.SLATE_CONTROL, Theme.RULE_STRONG,
+                Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
+        mQpRumbleRow.setPadding(Theme.dp(this, 10), 0, Theme.dp(this, 10), 0);
+        mQpRumbleSeek = makeRumbleSeekBar();
+        LinearLayout.LayoutParams qskLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        qskLp.rightMargin = Theme.dp(this, 8);
+        mQpRumbleRow.addView(mQpRumbleSeek, qskLp);
+        mQpRumblePct = new TextView(this);
+        mQpRumblePct.setText(mRumbleStrength + "%");
+        mQpRumblePct.setTextColor(Theme.CHALK_INK);
+        mQpRumblePct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mQpRumblePct.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        mQpRumblePct.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        Theme.styleMono(mQpRumblePct);
+        mQpRumbleRow.addView(mQpRumblePct, new LinearLayout.LayoutParams(
+                Theme.dp(this, 42), ViewGroup.LayoutParams.WRAP_CONTENT));
+        mQuickPanel.addView(mQpRumbleRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 42)));
 
         mQuickPanel.addView(makeFieldLabel("Bitrate (Mbps)"));
         LinearLayout qBrSeg = makeSegContainer();
@@ -1157,10 +1355,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 savePrefs();
                 refreshSegs();
                 DirectBridge.nativeStartStream(mCodec, mResMode, mBitrateMbps,
-                        mAudioEnable, true, mRumbleEnable, mHdrEnable, mSelectedUserId);
+                        mAudioEnable, true, true, mHdrEnable, mSelectedUserId);
             });
             Theme.styleMono(mQpBrBtns[i]);
-            qBrSeg.addView(mQpBrBtns[i], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+            qBrSeg.addView(mQpBrBtns[i], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
         }
         mQuickPanel.addView(qBrSeg);
 
@@ -1203,8 +1401,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
     private LinearLayout.LayoutParams qpBtnLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 48));
-        lp.bottomMargin = Theme.dp(this, 8);
+                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 44));
+        lp.bottomMargin = Theme.dp(this, 6);
         return lp;
     }
 
@@ -1212,6 +1410,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         if (mQpHudBtn == null) return;
         styleToggleChip(mQpHudBtn, mHudVisible);
         styleToggleChip(mQpRumbleBtn, mRumbleEnable);
+        if (mQpTrigBtn != null) styleToggleChip(mQpTrigBtn, mTriggersEnable);
         styleToggleChip(mQpLightBtn, mLightbarEnable);
         styleToggleChip(mQpGyroBtn, mGyroEnable);
         if (mQpSmoothBtn != null) styleToggleChip(mQpSmoothBtn, mSmoothPacing);
@@ -1221,6 +1420,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             mQpBrBtns[i].setBackground(Theme.segmentBg(this, sel));
             mQpBrBtns[i].setTextColor(sel ? Theme.CHALK_INK : Theme.COOL_MUTED);
         }
+        syncRumbleSliderUi();
     }
 
     private void styleToggleChip(TextView tv, boolean on) {
@@ -1236,7 +1436,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mQuickScrim.setVisibility(open ? View.VISIBLE : View.GONE);
         if (mInStream) {
             if (open) {
-                DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+                DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable,
+                        mTriggersEnable, mGyroEnable, false, mRumbleStrength);
                 mPad.setForwardEnabled(false);
             } else {
                 applyInputForwarding(true);
@@ -1247,28 +1448,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private void applyInputForwarding(boolean active) {
         if (active && mHidrawAvailable) {
             mPad.setForwardEnabled(false);
-            DirectBridge.nativeSetDaemonCfg(true, mRumbleEnable, mLightbarEnable, true, mGyroEnable, true);
+            DirectBridge.nativeSetDaemonCfg(true, mRumbleEnable, mLightbarEnable,
+                    mTriggersEnable, mGyroEnable, true, mRumbleStrength);
         } else if (active) {
-            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable,
+                    mTriggersEnable, mGyroEnable, false, mRumbleStrength);
             mPad.setForwardEnabled(true);
         } else {
-            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable, true, mGyroEnable, false);
+            DirectBridge.nativeSetDaemonCfg(false, mRumbleEnable, mLightbarEnable,
+                    mTriggersEnable, mGyroEnable, false, mRumbleStrength);
             mPad.setForwardEnabled(false);
         }
     }
 
     private void pushDaemonCfg() {
+        if (!mDaemonConnected) return;
         boolean active = (mInStream && !mQuickPanelOpen) || mPadOnlyActive;
-        if (active && mHidrawAvailable) {
-            DirectBridge.nativeSetDaemonCfg(true, mRumbleEnable, mLightbarEnable, true, mGyroEnable, true);
-        }
+        boolean fwd = active && mHidrawAvailable;
+        DirectBridge.nativeSetDaemonCfg(fwd, mRumbleEnable, mLightbarEnable,
+                mTriggersEnable, mGyroEnable, fwd, mRumbleStrength);
     }
 
     private void togglePadOnlyAdapter() {
         if (!mDaemonConnected || !mHostInfoReady) return;
         mPadOnlyActive = !mPadOnlyActive;
         if (mPadOnlyActive) {
-            DirectBridge.nativeStartPadOnly(mRumbleEnable, mSelectedUserId);
+            DirectBridge.nativeStartPadOnly(true, mSelectedUserId);
             applyInputForwarding(true);
         } else {
             applyInputForwarding(false);
@@ -1304,7 +1509,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         }
         DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
         DirectBridge.nativeStartStream(mCodec, mResMode, mBitrateMbps,
-                mAudioEnable, true, mRumbleEnable, mHdrEnable, mSelectedUserId);
+                mAudioEnable, true, true, mHdrEnable, mSelectedUserId);
     }
 
     private void exitStreamMode() {
@@ -1613,13 +1818,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 boolean isHdr = obj.optBoolean("hdr", false);
                 boolean isFb = obj.optBoolean("front_buffer", false);
                 double blitMs = obj.optDouble("blit_avg_ms", 0.0);
+                double fbWaitMs = obj.optDouble("fb_wait_avg_ms", 0.0);
                 String cName = (isHdr && "HEVC".equals(codec)) ? "HEVC10" : codec;
                 String tag = cimpl.contains("low_latency") ? (cName + " LL") : cName;
                 if (isFb) tag += " FB";
                 String line = isFb
                         ? String.format(
-                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | blit %.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
-                                tag, w, h, fps, mbps, decAvg, decP95, blitMs, rtt, padStr, shownTx, drops)
+                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | blit %.2f+%.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
+                                tag, w, h, fps, mbps, decAvg, decP95, blitMs, fbWaitMs, rtt, padStr, shownTx, drops)
                         : String.format(
                                 "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
                                 tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, shownTx, drops);

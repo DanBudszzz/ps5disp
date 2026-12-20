@@ -41,7 +41,7 @@ public final class DirectBridge {
     public static native void nativeSetFrontBuffer(boolean enabled);
     public static native void nativeSetDaemonCfg(
             boolean hidrawForward, boolean rumble, boolean lightbar,
-            boolean triggers, boolean gyro, boolean grabEvdev);
+            boolean triggers, boolean gyro, boolean grabEvdev, int rumblePct);
     public static native void nativeStartPadOnly(boolean rumbleEnable, int userId);
     public static native void nativeSendPadState(
             int buttons, int lx, int ly, int rx, int ry, int l2, int r2,

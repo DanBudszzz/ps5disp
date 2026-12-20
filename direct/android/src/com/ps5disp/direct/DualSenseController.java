@@ -81,6 +81,7 @@ public final class DualSenseController implements InputManager.InputDeviceListen
 
     private boolean mForwardEnabled = false;
     private boolean mRumbleEnabled = true;
+    private int mRumbleStrength = 100;
     private boolean mLightbarEnabled = true;
     private boolean mGyroEnabled = false;
 
@@ -168,6 +169,11 @@ public final class DualSenseController implements InputManager.InputDeviceListen
     public void setRumbleEnabled(boolean enabled) {
         mRumbleEnabled = enabled;
         if (!enabled) cancelRumble();
+    }
+
+    public void setRumbleStrength(int pct) {
+        mRumbleStrength = Math.max(0, Math.min(100, pct));
+        if (mRumbleStrength == 0) cancelRumble();
     }
 
     public void setLightbarEnabled(boolean enabled) {
@@ -370,22 +376,24 @@ public final class DualSenseController implements InputManager.InputDeviceListen
     private void doRumble(int heavy, int light, long durationMs) {
         if (mVibMgr == null || !mHasVibrator) return;
         try {
-            if (heavy <= 0 && light <= 0) {
+            if (mRumbleStrength <= 0 || (heavy <= 0 && light <= 0)) {
                 mVibMgr.cancel();
                 return;
             }
+            int sh = heavy > 0 ? Math.max(1, Math.min(255, Math.round(heavy * mRumbleStrength / 100f))) : 0;
+            int sl = light > 0 ? Math.max(1, Math.min(255, Math.round(light * mRumbleStrength / 100f))) : 0;
             int[] ids = mVibMgr.getVibratorIds();
             if (ids.length >= 2) {
                 CombinedVibration.ParallelCombination combo = CombinedVibration.startParallel();
-                if (heavy > 0) {
-                    combo.addVibrator(ids[0], VibrationEffect.createOneShot(durationMs, Math.min(255, heavy)));
+                if (sh > 0) {
+                    combo.addVibrator(ids[0], VibrationEffect.createOneShot(durationMs, sh));
                 }
-                if (light > 0) {
-                    combo.addVibrator(ids[1], VibrationEffect.createOneShot(durationMs, Math.min(255, light)));
+                if (sl > 0) {
+                    combo.addVibrator(ids[1], VibrationEffect.createOneShot(durationMs, sl));
                 }
                 mVibMgr.vibrate(combo.combine());
             } else if (ids.length == 1) {
-                int amp = Math.min(255, Math.max(heavy, light));
+                int amp = Math.max(sh, sl);
                 Vibrator v = mVibMgr.getVibrator(ids[0]);
                 v.vibrate(VibrationEffect.createOneShot(durationMs, amp));
             }

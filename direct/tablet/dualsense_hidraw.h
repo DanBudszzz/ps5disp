@@ -27,6 +27,10 @@ struct ds_hidraw {
   uint8_t last_r, last_g, last_b;
   int last_rgb_valid;
   int trig_logged;
+  uint8_t last_triggers[24];
+  int last_trig_valid;
+  int triggers_active;
+  uint64_t last_trig_ns;
   uint64_t last_rumble_ns;
   uint64_t last_ff_ns;
   char led_path[192];
@@ -50,14 +54,17 @@ int ds_hidraw_read_report(struct ds_hidraw *ds,
                           struct ps5disp_direct_pad_motion *mot_out,
                           int *has_motion,
                           uint64_t now_ns);
-/* Sends rumble + lightbar + adaptive triggers back to DualSense over BT Report 0x31 / USB 0x02. */
+/* Sends scaled rumble (kernel EV_FF) + lightbar (kernel leds) + opt-in adaptive triggers (BT 0x31 / USB 0x02 valid_flag0=0x0c only). */
 int ds_hidraw_send_output(struct ds_hidraw *ds,
                           const struct ps5disp_direct_pad_output *po,
                           int rumble_en,
+                          int rumble_pct,
                           int lightbar_en,
                           int triggers_en);
-/* Immediately zeroes both rumble motors and resets adaptive triggers to off. */
+/* Immediately zeroes both rumble motors. */
 int ds_hidraw_stop_rumble(struct ds_hidraw *ds);
+/* Cleanly resets L2/R2 adaptive triggers to off (0x05) without touching rumble or LEDs. */
+int ds_hidraw_clear_triggers(struct ds_hidraw *ds);
 
 #ifdef __cplusplus
 }

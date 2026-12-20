@@ -203,6 +203,61 @@ static int send_raw_bt_clear_once(struct ds_hidraw *ds) {
   }
 }
 
+static int send_raw_triggers_only(struct ds_hidraw *ds, uint8_t valid_mask,
+                                  const uint8_t l2[11], const uint8_t r2[11]) {
+  if (!ds || ds->hid_fd < 0) return -1;
+  uint8_t vf0 = 0;
+  if (valid_mask & 0x01u) vf0 |= 0x08u; /* L2 trigger effect only */
+  if (valid_mask & 0x02u) vf0 |= 0x04u; /* R2 trigger effect only */
+  if (vf0 == 0) return 0;
+
+  if (ds->is_bt) {
+    uint8_t buf[78];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x31;
+    buf[1] = (uint8_t)((ds->out_seq++ & 0x0fu) << 4);
+    buf[2] = 0x10; /* DS_OUTPUT_TAG */
+    buf[3] = vf0;  /* ONLY 0x04/0x08: never touch rumble (0x01/0x02) */
+    buf[4] = 0x00; /* valid_flag1 = 0: never touch LEDs */
+    if (valid_mask & 0x02u) memcpy(buf + 13, r2, 11);
+    if (valid_mask & 0x01u) memcpy(buf + 24, l2, 11);
+    buf[41] = 0x00; /* valid_flag2 = 0: never touch COMPATIBLE_VIBRATION2 */
+    uint8_t crc_in[75];
+    crc_in[0] = 0xa2;
+    memcpy(crc_in + 1, buf, 74);
+    uint32_t crc = ps5disp_crc32_nibble(crc_in, sizeof(crc_in));
+    buf[74] = (uint8_t)(crc & 0xffu);
+    buf[75] = (uint8_t)((crc >> 8) & 0xffu);
+    buf[76] = (uint8_t)((crc >> 16) & 0xffu);
+    buf[77] = (uint8_t)((crc >> 24) & 0xffu);
+    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+    if (w < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        LOG("raw trig BT failed: %s", strerror(errno));
+      }
+      return -1;
+    }
+    return 0;
+  } else {
+    uint8_t buf[48];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x02;
+    buf[1] = vf0;  /* ONLY 0x04/0x08: never touch rumble */
+    buf[2] = 0x00; /* valid_flag1 = 0 */
+    if (valid_mask & 0x02u) memcpy(buf + 11, r2, 11);
+    if (valid_mask & 0x01u) memcpy(buf + 22, l2, 11);
+    buf[39] = 0x00; /* valid_flag2 = 0 */
+    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+    if (w < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        LOG("raw trig USB failed: %s", strerror(errno));
+      }
+      return -1;
+    }
+    return 0;
+  }
+}
+
 void ds_hidraw_init(struct ds_hidraw *ds) {
   memset(ds, 0, sizeof(*ds));
   ds->hid_fd = -1;
@@ -232,6 +287,9 @@ void ds_hidraw_close(struct ds_hidraw *ds) {
   if (ds->hid_fd >= 0 || ds->ff_fd >= 0) {
     ds_hidraw_stop_rumble(ds);
   }
+  if (ds->hid_fd >= 0) {
+    ds_hidraw_clear_triggers(ds);
+  }
   if (ds->ff_fd >= 0) {
     if (ds->ff_id >= 0) {
       ioctl(ds->ff_fd, EVIOCRMFF, ds->ff_id);
@@ -256,6 +314,10 @@ void ds_hidraw_close(struct ds_hidraw *ds) {
   ds->last_light = 0;
   ds->last_rumble_ns = 0;
   ds->last_ff_ns = 0;
+  ds->last_trig_valid = 0;
+  ds->triggers_active = 0;
+  ds->last_trig_ns = 0;
+  memset(ds->last_triggers, 0, sizeof(ds->last_triggers));
   ds->name[0] = '\0';
   ds->dev_path[0] = '\0';
 }
@@ -497,13 +559,15 @@ int ds_hidraw_read_report(struct ds_hidraw *ds,
 int ds_hidraw_send_output(struct ds_hidraw *ds,
                           const struct ps5disp_direct_pad_output *po,
                           int rumble_en,
+                          int rumble_pct,
                           int lightbar_en,
                           int triggers_en) {
-  (void)triggers_en;
   if (!ds || !po) return -1;
 
-  /* Do not blindly write unverified raw trigger bytes to /dev/hidraw0;
-   * log first 5 non-zero trigger payloads from PS5 for inspection. */
+  if (rumble_pct < 0) rumble_pct = 0;
+  if (rumble_pct > 100) rumble_pct = 100;
+
+  /* Log first 5 non-zero trigger payloads from PS5 for inspection. */
   if (ds->trig_logged < 5) {
     int any_nz = 0;
     for (int i = 0; i < 24; ++i) {
@@ -524,8 +588,22 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
     }
   }
 
-  uint8_t heavy_val = rumble_en ? po->motor_heavy : 0;
-  uint8_t light_val = rumble_en ? po->motor_light : 0;
+  uint8_t heavy_val = 0;
+  uint8_t light_val = 0;
+  if (rumble_en && rumble_pct > 0) {
+    if (po->motor_heavy > 0) {
+      uint32_t hv = ((uint32_t)po->motor_heavy * (uint32_t)rumble_pct + 50u) / 100u;
+      if (hv == 0) hv = 1;
+      if (hv > 255u) hv = 255u;
+      heavy_val = (uint8_t)hv;
+    }
+    if (po->motor_light > 0) {
+      uint32_t lv = ((uint32_t)po->motor_light * (uint32_t)rumble_pct + 50u) / 100u;
+      if (lv == 0) lv = 1;
+      if (lv > 255u) lv = 255u;
+      light_val = (uint8_t)lv;
+    }
+  }
 
   /* 1. Rumble via kernel hid-playstation.c EV_FF (FF_RUMBLE) with 1s auto-stop */
   if (ds->ff_fd >= 0) {
@@ -568,7 +646,8 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
           ssize_t wr = write(ds->ff_fd, &play, sizeof(play));
           (void)wr;
           if (heavy_val != ds->last_heavy || light_val != ds->last_light) {
-            LOG("ff-out: heavy=%u light=%u id=%d", heavy_val, light_val, ds->ff_id);
+            LOG("ff-out: heavy=%u light=%u pct=%d id=%d",
+                heavy_val, light_val, rumble_pct, ds->ff_id);
           }
           ds->rumble_active = 1;
           ds->last_heavy = heavy_val;
@@ -626,7 +705,8 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
     }
     int now_active = (heavy_val > 0 || light_val > 0) ? 1 : 0;
     if (heavy_val != ds->last_heavy || light_val != ds->last_light) {
-      LOG("hid-out: heavy=%u light=%u bt=%d", heavy_val, light_val, ds->is_bt);
+      LOG("hid-out: heavy=%u light=%u pct=%d bt=%d",
+          heavy_val, light_val, rumble_pct, ds->is_bt);
     }
     ds->rumble_active = now_active;
     ds->last_heavy = heavy_val;
@@ -650,7 +730,61 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
       }
     }
   }
+
+  /* 3. Opt-in Adaptive Triggers (strictly change-driven, valid_flag0=0x0c only) */
+  if (!triggers_en) {
+    if (ds->triggers_active) {
+      ds_hidraw_clear_triggers(ds);
+    }
+  } else if (ds->hid_fd >= 0) {
+    uint8_t mask = po->triggers[0] & 0x03u;
+    if (mask == 0) {
+      if (po->triggers[1] != 0) mask |= 0x01u;
+      if (po->triggers[12] != 0) mask |= 0x02u;
+    }
+    if (mask != 0) {
+      int changed = !ds->last_trig_valid ||
+                    memcmp(po->triggers, ds->last_triggers, 23) != 0;
+      uint64_t now_t = ds_mono_ns();
+      if (changed && (!ds->last_trig_valid || (now_t - ds->last_trig_ns >= 25000000ull))) {
+        if (send_raw_triggers_only(ds, mask, po->triggers + 1, po->triggers + 12) == 0) {
+          memcpy(ds->last_triggers, po->triggers, 24);
+          ds->last_trig_valid = 1;
+          ds->last_trig_ns = now_t;
+          ds->out_reports++;
+          int active = (((mask & 0x01u) && po->triggers[1] != 0x05u && po->triggers[1] != 0x00u) ||
+                        ((mask & 0x02u) && po->triggers[12] != 0x05u && po->triggers[12] != 0x00u))
+                           ? 1 : 0;
+          ds->triggers_active = active;
+          LOG("trig-out: mask=0x%x l2=%02x r2=%02x active=%d",
+              mask, po->triggers[1], po->triggers[12], active);
+        }
+      }
+    }
+  }
   return 0;
+}
+
+int ds_hidraw_clear_triggers(struct ds_hidraw *ds) {
+  if (!ds) return 0;
+  if (ds->hid_fd < 0 || (!ds->triggers_active && !ds->last_trig_valid)) {
+    ds->triggers_active = 0;
+    ds->last_trig_valid = 0;
+    memset(ds->last_triggers, 0, sizeof(ds->last_triggers));
+    return 0;
+  }
+  uint8_t off11[11];
+  memset(off11, 0, sizeof(off11));
+  off11[0] = 0x05;
+  int rc = send_raw_triggers_only(ds, 0x03u, off11, off11);
+  if (rc == 0) {
+    LOG("trig-clear: L2/R2 off");
+    ds->out_reports++;
+  }
+  ds->triggers_active = 0;
+  ds->last_trig_valid = 0;
+  memset(ds->last_triggers, 0, sizeof(ds->last_triggers));
+  return rc;
 }
 
 int ds_hidraw_stop_rumble(struct ds_hidraw *ds) {

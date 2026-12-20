@@ -52,11 +52,15 @@
 
 namespace {
 
-static uint64_t fb_mono_us() {
+static int64_t fb_mono_ns() {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000000ull +
-         static_cast<uint64_t>(ts.tv_nsec) / 1000ull;
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL +
+         static_cast<int64_t>(ts.tv_nsec);
+}
+
+static uint64_t fb_mono_us() {
+  return static_cast<uint64_t>(fb_mono_ns() / 1000LL);
 }
 
 static void fb_pin_big_cores() {
@@ -203,13 +207,22 @@ void FrontBufferRenderer::onImageAvailable(void *ctx, AImageReader * /*reader*/)
   self->cv_.notify_one();
 }
 
-bool FrontBufferRenderer::init(ANativeWindow *display_win, int vid_w, int vid_h) {
+bool FrontBufferRenderer::init(ANativeWindow *display_win, int vid_w, int vid_h,
+                               const FrontBufferVsyncClock *vsync_clock) {
   destroy();
   if (!display_win || vid_w <= 0 || vid_h <= 0) return false;
   ANativeWindow_acquire(display_win);
   display_win_ = display_win;
+  vsync_clock_ = vsync_clock;
   vid_w_ = vid_w;
   vid_h_ = vid_h;
+  {
+    std::lock_guard<std::mutex> slk(stat_mu_);
+    blit_sum_us_ = 0;
+    blit_cnt_ = 0;
+    wait_sum_us_ = 0;
+    wait_cnt_ = 0;
+  }
 
   media_status_t st = AImageReader_newWithUsage(
       vid_w_, vid_h_, AIMAGE_FORMAT_PRIVATE,
@@ -258,6 +271,15 @@ double FrontBufferRenderer::consumeBlitAvgMs() {
   double avg = (static_cast<double>(blit_sum_us_) / static_cast<double>(blit_cnt_)) * 1e-3;
   blit_sum_us_ = 0;
   blit_cnt_ = 0;
+  return avg;
+}
+
+double FrontBufferRenderer::consumePhaseWaitAvgMs() {
+  std::lock_guard<std::mutex> lk(stat_mu_);
+  if (wait_cnt_ == 0) return 0.0;
+  double avg = (static_cast<double>(wait_sum_us_) / static_cast<double>(wait_cnt_)) * 1e-3;
+  wait_sum_us_ = 0;
+  wait_cnt_ = 0;
   return avg;
 }
 
@@ -456,13 +478,15 @@ void FrontBufferRenderer::glThreadMain() {
   EGLint sw = 0, sh = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &sw);
   eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh);
-  FBL_I("FrontBufferRenderer active (EGL_SINGLE_BUFFER=1 auto_refresh=1 surf=%dx%d vid=%dx%d prio_hi=%d fence_sync=%d)",
-        sw, sh, vid_w_, vid_h_, has_prio ? 1 : 0, has_native_fence ? 1 : 0);
+  FBL_I("FrontBufferRenderer active (EGL_SINGLE_BUFFER=1 auto_refresh=1 surf=%dx%d vid=%dx%d prio_hi=%d fence_sync=%d vsync_phase=%d)",
+        sw, sh, vid_w_, vid_h_, has_prio ? 1 : 0, has_native_fence ? 1 : 0,
+        (vsync_clock_ != nullptr) ? 1 : 0);
   signal_init(true);
 
   int last_sw = -1, last_sh = -1;
   int vp_x = 0, vp_y = 0, vp_w = sw, vp_h = sh;
   bool logged_first_frame = false;
+  int64_t blit_ema_ns = 2500000LL;
   const EGLint img_attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
 
   while (true) {
@@ -511,8 +535,11 @@ void FrontBufferRenderer::glThreadMain() {
       if (u_min > u_max) { u_min = x0; u_max = x0 + sx; }
       if (v_min > v_max) { v_min = y0; v_max = y0 + sy; }
 
+      bool do_vsync_phase = (vsync_clock_ != nullptr &&
+                             vsync_clock_->valid.load(std::memory_order_acquire));
+
       if (fence_fd >= 0) {
-        if (has_native_fence) {
+        if (!do_vsync_phase && has_native_fence) {
           EGLint sync_attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence_fd, EGL_NONE};
           EGLSyncKHR sync = fnCreateSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attrs);
           if (sync != EGL_NO_SYNC_KHR) {
@@ -537,7 +564,6 @@ void FrontBufferRenderer::glThreadMain() {
           ? fnCreateImg(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cbuf, img_attrs)
           : EGL_NO_IMAGE_KHR;
       if (eimg != EGL_NO_IMAGE_KHR) {
-        uint64_t t0 = fb_mono_us();
         eglQuerySurface(dpy, surf, EGL_WIDTH, &sw);
         eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh);
         if (sw != last_sw || sh != last_sh) {
@@ -552,10 +578,11 @@ void FrontBufferRenderer::glThreadMain() {
         }
         if (!logged_first_frame) {
           logged_first_frame = true;
-          FBL_I("FrontBuffer first frame: aimage=%dx%d ahb=%ux%u stride=%u crop=(%d,%d)-(%d,%d) vp=(%d,%d %dx%d) fence_sync=%d",
+          FBL_I("FrontBuffer first frame: aimage=%dx%d ahb=%ux%u stride=%u crop=(%d,%d)-(%d,%d) vp=(%d,%d %dx%d) fence_sync=%d vsync_phase=%d",
                 iw, ih, desc.width, desc.height, desc.stride,
                 crop.left, crop.top, crop.right, crop.bottom,
-                vp_x, vp_y, vp_w, vp_h, has_native_fence ? 1 : 0);
+                vp_x, vp_y, vp_w, vp_h, has_native_fence ? 1 : 0,
+                do_vsync_phase ? 1 : 0);
         }
         glEnable(GL_SCISSOR_TEST);
         glScissor(vp_x, vp_y, vp_w, vp_h);
@@ -564,9 +591,55 @@ void FrontBufferRenderer::glThreadMain() {
         fnTargetTex(GL_TEXTURE_EXTERNAL_OES, reinterpret_cast<GLeglImageOES>(eimg));
         glUniform4f(loc_crop, x0, y0, sx, sy);
         glUniform4f(loc_clamp, u_min, v_min, u_max, v_max);
+
+        /* VSYNC-phased draw: time the ~2.4 ms blit to finish ~0.8 ms before HW-VSYNC. */
+        if (do_vsync_phase) {
+          int64_t P = vsync_clock_->period_ns.load(std::memory_order_relaxed);
+          if (P < 4000000LL || P > 34000000LL) P = 8333333LL;
+          int64_t v_target = vsync_clock_->present_ns.load(std::memory_order_relaxed);
+          int64_t lead = blit_ema_ns + 800000LL;
+          if (lead < 2000000LL) lead = 2000000LL;
+          if (lead > P - 1500000LL) lead = P - 1500000LL;
+          int64_t now = fb_mono_ns();
+          if (v_target - lead < now) {
+            int64_t k = ((now - (v_target - lead)) + P - 1) / P;
+            v_target += k * P;
+          } else {
+            while ((v_target - P) - lead >= now) {
+              v_target -= P;
+            }
+          }
+          int64_t target_start = v_target - lead;
+          int64_t wait_ns = target_start - now;
+          if (wait_ns > P) {
+            wait_ns = P;
+            target_start = now + wait_ns;
+          }
+          if (wait_ns >= 150000LL) {
+            struct timespec ts;
+            ts.tv_sec = static_cast<time_t>(target_start / 1000000000LL);
+            ts.tv_nsec = static_cast<long>(target_start % 1000000000LL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+            int64_t waited_us = (fb_mono_ns() - now) / 1000LL;
+            if (waited_us > 0 && waited_us < 50000LL) {
+              std::lock_guard<std::mutex> slk(stat_mu_);
+              wait_sum_us_ += static_cast<uint64_t>(waited_us);
+              wait_cnt_++;
+            }
+          } else {
+            std::lock_guard<std::mutex> slk(stat_mu_);
+            wait_cnt_++;
+          }
+        }
+
+        uint64_t t0 = fb_mono_us();
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glFinish();
         uint64_t dt = fb_mono_us() - t0;
+        int64_t dt_ns = static_cast<int64_t>(dt) * 1000LL;
+        blit_ema_ns = (blit_ema_ns * 3LL + dt_ns) / 4LL;
+        if (blit_ema_ns < 500000LL) blit_ema_ns = 500000LL;
+        if (blit_ema_ns > 6000000LL) blit_ema_ns = 6000000LL;
         {
           std::lock_guard<std::mutex> slk(stat_mu_);
           blit_sum_us_ += dt;
