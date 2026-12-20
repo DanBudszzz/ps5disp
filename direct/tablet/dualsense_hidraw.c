@@ -56,9 +56,158 @@ static int read_small_file(const char *path, char *buf, size_t cap) {
   return (int)n;
 }
 
+static int write_small_file(const char *path, const char *s) {
+  int fd = open(path, O_WRONLY);
+  if (fd < 0) return -1;
+  size_t len = strlen(s);
+  ssize_t w = write(fd, s, len);
+  close(fd);
+  return (w == (ssize_t)len) ? 0 : -1;
+}
+
+static int ff_test_bit(const unsigned long *bits, unsigned int bit) {
+  const unsigned int w = (unsigned int)(sizeof(unsigned long) * 8u);
+  return (int)((bits[bit / w] >> (bit % w)) & 1ul);
+}
+
+static void open_ff_and_led(struct ds_hidraw *ds) {
+  /* 1. Find main DualSense gamepad evdev node supporting EV_FF / FF_RUMBLE */
+  if (ds->ff_fd < 0) {
+    DIR *dir = opendir("/sys/class/input");
+    if (dir) {
+      struct dirent *de;
+      while ((de = readdir(dir)) != NULL && ds->ff_fd < 0) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        char p[192], vbuf[32], pbuf[32], nbuf[128];
+        snprintf(p, sizeof(p), "/sys/class/input/%s/device/id/vendor", de->d_name);
+        if (read_small_file(p, vbuf, sizeof(vbuf)) <= 0) continue;
+        if (strtoul(vbuf, NULL, 16) != 0x054c) continue;
+        snprintf(p, sizeof(p), "/sys/class/input/%s/device/id/product", de->d_name);
+        if (read_small_file(p, pbuf, sizeof(pbuf)) <= 0) continue;
+        unsigned long pid = strtoul(pbuf, NULL, 16);
+        if (pid != 0x0ce6 && pid != 0x0df2) continue;
+
+        snprintf(p, sizeof(p), "/sys/class/input/%s/device/name", de->d_name);
+        nbuf[0] = '\0';
+        read_small_file(p, nbuf, sizeof(nbuf));
+        if (strstr(nbuf, "Touchpad") != NULL || strstr(nbuf, "Motion Sensors") != NULL) {
+          continue;
+        }
+
+        char evp[64];
+        snprintf(evp, sizeof(evp), "/dev/input/%s", de->d_name);
+        int fd = open(evp, O_RDWR | O_NONBLOCK);
+        if (fd < 0) {
+          LOG("open FF %s failed: %s", evp, strerror(errno));
+          continue;
+        }
+        unsigned long ff_bits[(FF_MAX + (sizeof(unsigned long) * 8) - 1) / (sizeof(unsigned long) * 8)];
+        memset(ff_bits, 0, sizeof(ff_bits));
+        if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0 &&
+            ff_test_bit(ff_bits, FF_RUMBLE)) {
+          ds->ff_fd = fd;
+          ds->ff_id = -1;
+          LOG("evdev FF opened: %s (%s)", evp, nbuf[0] ? nbuf : "DualSense");
+        } else {
+          close(fd);
+        }
+      }
+      closedir(dir);
+    }
+  }
+
+  /* 2. Find kernel hid-playstation RGB indicator LED under /sys/devices/virtual/misc/uhid */
+  if (!ds->led_path[0]) {
+    const char *uhid_root = "/sys/devices/virtual/misc/uhid";
+    DIR *udir = opendir(uhid_root);
+    if (udir) {
+      struct dirent *ue;
+      while ((ue = readdir(udir)) != NULL && !ds->led_path[0]) {
+        if (strstr(ue->d_name, "054C:0CE6") == NULL &&
+            strstr(ue->d_name, "054C:0DF2") == NULL) {
+          continue;
+        }
+        char leds_dir[256];
+        snprintf(leds_dir, sizeof(leds_dir), "%s/%s/leds", uhid_root, ue->d_name);
+        DIR *ldir = opendir(leds_dir);
+        if (!ldir) continue;
+        struct dirent *le;
+        while ((le = readdir(ldir)) != NULL && !ds->led_path[0]) {
+          if (strstr(le->d_name, ":rgb:indicator") == NULL) continue;
+          char mi[320], br[320];
+          int mn = snprintf(mi, sizeof(mi), "%s/%s/multi_intensity", leds_dir, le->d_name);
+          int bn = snprintf(br, sizeof(br), "%s/%s/brightness", leds_dir, le->d_name);
+          if (mn > 0 && (size_t)mn < sizeof(ds->led_path) && access(mi, W_OK) == 0) {
+            memcpy(ds->led_path, mi, (size_t)mn + 1);
+            if (bn > 0 && (size_t)bn < sizeof(br)) {
+              write_small_file(br, "255\n");
+            }
+            LOG("rgb led opened: %s", ds->led_path);
+          }
+        }
+        closedir(ldir);
+      }
+      closedir(udir);
+    }
+  }
+}
+
+static int send_raw_bt_clear_once(struct ds_hidraw *ds) {
+  if (!ds || ds->hid_fd < 0) return -1;
+  if (ds->is_bt) {
+    uint8_t buf[78];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x31;
+    buf[1] = (uint8_t)((ds->out_seq++ & 0x0fu) << 4);
+    buf[2] = 0x10; /* DS_OUTPUT_TAG */
+    buf[3] = 0x0f; /* valid_flag0: compat rumble + haptics select + R2 + L2 */
+    buf[4] = 0x00; /* valid_flag1 */
+    buf[5] = 0x00; /* motor_right = 0 */
+    buf[6] = 0x00; /* motor_left = 0 */
+    buf[13] = 0x05; /* R2 trigger off */
+    buf[24] = 0x05; /* L2 trigger off */
+    buf[41] = 0x04; /* common+38 = valid_flag2 = COMPATIBLE_VIBRATION2 */
+    uint8_t crc_in[75];
+    crc_in[0] = 0xa2;
+    memcpy(crc_in + 1, buf, 74);
+    uint32_t crc = ps5disp_crc32_nibble(crc_in, sizeof(crc_in));
+    buf[74] = (uint8_t)(crc & 0xffu);
+    buf[75] = (uint8_t)((crc >> 8) & 0xffu);
+    buf[76] = (uint8_t)((crc >> 16) & 0xffu);
+    buf[77] = (uint8_t)((crc >> 24) & 0xffu);
+    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+    if (w < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        LOG("raw clear BT failed: %s", strerror(errno));
+      }
+      return -1;
+    }
+    return 0;
+  } else {
+    uint8_t buf[48];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 0x02;
+    buf[1] = 0x0f;
+    buf[2] = 0x00;
+    buf[11] = 0x05;
+    buf[22] = 0x05;
+    buf[39] = 0x04;
+    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+    if (w < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        LOG("raw clear USB failed: %s", strerror(errno));
+      }
+      return -1;
+    }
+    return 0;
+  }
+}
+
 void ds_hidraw_init(struct ds_hidraw *ds) {
   memset(ds, 0, sizeof(*ds));
   ds->hid_fd = -1;
+  ds->ff_fd = -1;
+  ds->ff_id = -1;
   for (int i = 0; i < 4; ++i) ds->ev_fds[i] = -1;
   ds->batt_pct = -1;
 }
@@ -80,9 +229,19 @@ static void release_grab(struct ds_hidraw *ds) {
 }
 
 void ds_hidraw_close(struct ds_hidraw *ds) {
-  if (ds->hid_fd >= 0) {
+  if (ds->hid_fd >= 0 || ds->ff_fd >= 0) {
     ds_hidraw_stop_rumble(ds);
   }
+  if (ds->ff_fd >= 0) {
+    if (ds->ff_id >= 0) {
+      ioctl(ds->ff_fd, EVIOCRMFF, ds->ff_id);
+      ds->ff_id = -1;
+    }
+    close(ds->ff_fd);
+    ds->ff_fd = -1;
+  }
+  ds->led_path[0] = '\0';
+  ds->last_rgb_valid = 0;
   release_grab(ds);
   if (ds->hid_fd >= 0) {
     close(ds->hid_fd);
@@ -96,6 +255,7 @@ void ds_hidraw_close(struct ds_hidraw *ds) {
   ds->last_heavy = 0;
   ds->last_light = 0;
   ds->last_rumble_ns = 0;
+  ds->last_ff_ns = 0;
   ds->name[0] = '\0';
   ds->dev_path[0] = '\0';
 }
@@ -201,6 +361,8 @@ int ds_hidraw_scan(struct ds_hidraw *ds, uint64_t now_ns) {
 
     LOG("hidraw opened: %s (%s %04X:%04X bus=%s)", ds->dev_path, ds->name,
         ds->vid, ds->pid, ds->is_bt ? "BT" : "USB");
+    open_ff_and_led(ds);
+    send_raw_bt_clear_once(ds);
     closedir(dir);
     return 1;
   }
@@ -337,111 +499,174 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
                           int rumble_en,
                           int lightbar_en,
                           int triggers_en) {
-  if (ds->hid_fd < 0 || !po) return -1;
-  uint8_t heavy_val = rumble_en ? po->motor_heavy : 0;
-  uint8_t light_val = rumble_en ? po->motor_light : 0;
-  int send_rumble = rumble_en || ds->rumble_active;
+  (void)triggers_en;
+  if (!ds || !po) return -1;
 
-  uint8_t valid0 = 0;
-  uint8_t valid1 = 0;
-  if (send_rumble) valid0 |= 0x03u; /* compatible rumble + haptics select */
-  if (triggers_en) valid0 |= 0x0cu; /* R2 (0x04) + L2 (0x08) */
-  if (lightbar_en) valid1 |= 0x04u; /* lightbar RGB */
-  if (valid0 == 0 && valid1 == 0) return 0;
-
-  if (ds->is_bt) {
-    /* Match Linux kernel hid-playstation.c struct dualsense_output_report_bt (78B):
-     *   [0]     = 0x31 (DS_OUTPUT_REPORT_BT)
-     *   [1]     = (seq << 4) | 0x00
-     *   [2]     = 0x10 (DS_OUTPUT_TAG)
-     *   [3..]   = struct dualsense_output_report_common
-     *   [74..77]= CRC-32 LE over [0xA2, buf[0..73]]
-     */
-    uint8_t buf[78];
-    memset(buf, 0, sizeof(buf));
-    buf[0] = 0x31;
-    buf[1] = (uint8_t)((ds->out_seq++ & 0x0fu) << 4);
-    buf[2] = 0x10;
-    buf[3] = valid0;
-    buf[4] = valid1;
-    if (send_rumble) {
-      buf[5] = light_val; /* common.motor_right (light/high-freq) */
-      buf[6] = heavy_val; /* common.motor_left  (heavy/low-freq) */
-    }
-    if (triggers_en) {
-      memcpy(buf + 13, po->triggers + 12, 11); /* R2: common + 10 */
-      memcpy(buf + 24, po->triggers + 1, 11);  /* L2: common + 21 */
-    }
-    if (lightbar_en) {
-      buf[47] = po->color_r; /* common + 44 */
-      buf[48] = po->color_g; /* common + 45 */
-      buf[49] = po->color_b; /* common + 46 */
-    }
-    uint8_t crc_in[75];
-    crc_in[0] = 0xa2;
-    memcpy(crc_in + 1, buf, 74);
-    uint32_t crc = ps5disp_crc32_nibble(crc_in, sizeof(crc_in));
-    buf[74] = (uint8_t)(crc & 0xffu);
-    buf[75] = (uint8_t)((crc >> 8) & 0xffu);
-    buf[76] = (uint8_t)((crc >> 16) & 0xffu);
-    buf[77] = (uint8_t)((crc >> 24) & 0xffu);
-    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
-    if (w < 0) {
-      if (errno != EAGAIN && errno != EWOULDBLOCK) {
-        LOG("write BT output failed: %s", strerror(errno));
+  /* Do not blindly write unverified raw trigger bytes to /dev/hidraw0;
+   * log first 5 non-zero trigger payloads from PS5 for inspection. */
+  if (ds->trig_logged < 5) {
+    int any_nz = 0;
+    for (int i = 0; i < 24; ++i) {
+      if (po->triggers[i] != 0) {
+        any_nz = 1;
+        break;
       }
-      return -1;
     }
-  } else {
-    uint8_t buf[48];
-    memset(buf, 0, sizeof(buf));
-    buf[0] = 0x02;
-    buf[1] = valid0;
-    buf[2] = valid1;
-    if (send_rumble) {
-      buf[3] = light_val;
-      buf[4] = heavy_val;
-    }
-    if (triggers_en) {
-      memcpy(buf + 11, po->triggers + 12, 11);
-      memcpy(buf + 22, po->triggers + 1, 11);
-    }
-    if (lightbar_en) {
-      buf[45] = po->color_r;
-      buf[46] = po->color_g;
-      buf[47] = po->color_b;
-    }
-    ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
-    if (w < 0) {
-      if (errno != EAGAIN && errno != EWOULDBLOCK) {
-        LOG("write USB output failed: %s", strerror(errno));
+    if (any_nz) {
+      char hbuf[80];
+      int hp = 0;
+      for (int i = 0; i < 24 && hp + 4 < (int)sizeof(hbuf); ++i) {
+        hp += snprintf(hbuf + hp, sizeof(hbuf) - (size_t)hp, "%s%02x",
+                       i ? " " : "", po->triggers[i]);
       }
-      return -1;
+      LOG("ps5-triggers[%d]: %s", ds->trig_logged, hbuf);
+      ds->trig_logged++;
     }
   }
 
-  ds->out_reports++;
-  if (send_rumble) {
+  uint8_t heavy_val = rumble_en ? po->motor_heavy : 0;
+  uint8_t light_val = rumble_en ? po->motor_light : 0;
+
+  /* 1. Rumble via kernel hid-playstation.c EV_FF (FF_RUMBLE) with 1s auto-stop */
+  if (ds->ff_fd >= 0) {
+    if (heavy_val == 0 && light_val == 0) {
+      if (ds->rumble_active || ds->last_heavy != 0 || ds->last_light != 0) {
+        if (ds->ff_id >= 0) {
+          struct input_event ev;
+          memset(&ev, 0, sizeof(ev));
+          ev.type = EV_FF;
+          ev.code = (uint16_t)ds->ff_id;
+          ev.value = 0;
+          ssize_t wr = write(ds->ff_fd, &ev, sizeof(ev));
+          (void)wr;
+        }
+        LOG("ff-out: heavy=0 light=0");
+        ds->rumble_active = 0;
+        ds->last_heavy = 0;
+        ds->last_light = 0;
+        ds->out_reports++;
+      }
+    } else {
+      uint64_t now = ds_mono_ns();
+      if (heavy_val != ds->last_heavy || light_val != ds->last_light ||
+          (now - ds->last_ff_ns >= 400000000ull)) {
+        struct ff_effect eff;
+        memset(&eff, 0, sizeof(eff));
+        eff.type = FF_RUMBLE;
+        eff.id = (int16_t)ds->ff_id;
+        eff.u.rumble.strong_magnitude = (uint16_t)((uint32_t)heavy_val * 257u);
+        eff.u.rumble.weak_magnitude = (uint16_t)((uint32_t)light_val * 257u);
+        eff.replay.length = 1000; /* 1.0s kernel auto-stop > 800ms PS5 keepalive */
+        eff.replay.delay = 0;
+        if (ioctl(ds->ff_fd, EVIOCSFF, &eff) == 0) {
+          ds->ff_id = eff.id;
+          struct input_event play;
+          memset(&play, 0, sizeof(play));
+          play.type = EV_FF;
+          play.code = (uint16_t)ds->ff_id;
+          play.value = 1;
+          ssize_t wr = write(ds->ff_fd, &play, sizeof(play));
+          (void)wr;
+          if (heavy_val != ds->last_heavy || light_val != ds->last_light) {
+            LOG("ff-out: heavy=%u light=%u id=%d", heavy_val, light_val, ds->ff_id);
+          }
+          ds->rumble_active = 1;
+          ds->last_heavy = heavy_val;
+          ds->last_light = light_val;
+          ds->last_rumble_ns = now;
+          ds->last_ff_ns = now;
+          ds->out_reports++;
+        } else {
+          LOG("EVIOCSFF failed: %s", strerror(errno));
+        }
+      }
+    }
+  } else if (ds->hid_fd >= 0 && (rumble_en || ds->rumble_active)) {
+    /* Safe fallback if kernel EV_FF unavailable: v1+v2 flags, never touch triggers */
+    if (ds->is_bt) {
+      uint8_t buf[78];
+      memset(buf, 0, sizeof(buf));
+      buf[0] = 0x31;
+      buf[1] = (uint8_t)((ds->out_seq++ & 0x0fu) << 4);
+      buf[2] = 0x10;
+      buf[3] = 0x02; /* HAPTICS_SELECT */
+      buf[5] = light_val;
+      buf[6] = heavy_val;
+      buf[41] = 0x04; /* COMPATIBLE_VIBRATION2 */
+      uint8_t crc_in[75];
+      crc_in[0] = 0xa2;
+      memcpy(crc_in + 1, buf, 74);
+      uint32_t crc = ps5disp_crc32_nibble(crc_in, sizeof(crc_in));
+      buf[74] = (uint8_t)(crc & 0xffu);
+      buf[75] = (uint8_t)((crc >> 8) & 0xffu);
+      buf[76] = (uint8_t)((crc >> 16) & 0xffu);
+      buf[77] = (uint8_t)((crc >> 24) & 0xffu);
+      ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+      if (w < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          LOG("write BT output failed: %s", strerror(errno));
+        }
+        return -1;
+      }
+    } else {
+      uint8_t buf[48];
+      memset(buf, 0, sizeof(buf));
+      buf[0] = 0x02;
+      buf[1] = 0x02;
+      buf[3] = light_val;
+      buf[4] = heavy_val;
+      buf[39] = 0x04;
+      ssize_t w = write(ds->hid_fd, buf, sizeof(buf));
+      if (w < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+          LOG("write USB output failed: %s", strerror(errno));
+        }
+        return -1;
+      }
+    }
     int now_active = (heavy_val > 0 || light_val > 0) ? 1 : 0;
     if (heavy_val != ds->last_heavy || light_val != ds->last_light) {
-      LOG("hid-out: heavy=%u light=%u rgb=%u,%u,%u bt=%d",
-          heavy_val, light_val, po->color_r, po->color_g, po->color_b, ds->is_bt);
+      LOG("hid-out: heavy=%u light=%u bt=%d", heavy_val, light_val, ds->is_bt);
     }
     ds->rumble_active = now_active;
     ds->last_heavy = heavy_val;
     ds->last_light = light_val;
     if (now_active) ds->last_rumble_ns = ds_mono_ns();
+    ds->out_reports++;
+  }
+
+  /* 2. Lightbar RGB via kernel hid-playstation.c leds sysfs */
+  if (lightbar_en && ds->led_path[0]) {
+    if (!ds->last_rgb_valid || po->color_r != ds->last_r ||
+        po->color_g != ds->last_g || po->color_b != ds->last_b) {
+      char rgb_buf[32];
+      snprintf(rgb_buf, sizeof(rgb_buf), "%u %u %u\n",
+               po->color_r, po->color_g, po->color_b);
+      if (write_small_file(ds->led_path, rgb_buf) == 0) {
+        ds->last_r = po->color_r;
+        ds->last_g = po->color_g;
+        ds->last_b = po->color_b;
+        ds->last_rgb_valid = 1;
+      }
+    }
   }
   return 0;
 }
 
 int ds_hidraw_stop_rumble(struct ds_hidraw *ds) {
-  if (!ds || ds->hid_fd < 0) return 0;
-  struct ps5disp_direct_pad_output zero_po;
-  memset(&zero_po, 0, sizeof(zero_po));
-  zero_po.triggers[1] = 0x05;  /* L2 off */
-  zero_po.triggers[12] = 0x05; /* R2 off */
-  int rc = ds_hidraw_send_output(ds, &zero_po, 1, 0, 1);
+  if (!ds) return 0;
+  int rc = 0;
+  if (ds->ff_fd >= 0 && ds->ff_id >= 0) {
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = EV_FF;
+    ev.code = (uint16_t)ds->ff_id;
+    ev.value = 0;
+    ssize_t wr = write(ds->ff_fd, &ev, sizeof(ev));
+    if (wr < 0) rc = -1;
+  } else if (ds->hid_fd >= 0) {
+    rc = send_raw_bt_clear_once(ds);
+  }
   ds->rumble_active = 0;
   ds->last_heavy = 0;
   ds->last_light = 0;

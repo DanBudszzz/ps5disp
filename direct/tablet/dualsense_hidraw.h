@@ -11,6 +11,8 @@ extern "C" {
 
 struct ds_hidraw {
   int hid_fd;
+  int ff_fd;
+  int ff_id;
   int ev_fds[4];
   int n_ev;
   int grabbed;
@@ -22,7 +24,12 @@ struct ds_hidraw {
   int rumble_active;
   uint8_t last_heavy;
   uint8_t last_light;
+  uint8_t last_r, last_g, last_b;
+  int last_rgb_valid;
+  int trig_logged;
   uint64_t last_rumble_ns;
+  uint64_t last_ff_ns;
+  char led_path[192];
   char name[96];
   char dev_path[64];
   uint64_t tx_reports;
