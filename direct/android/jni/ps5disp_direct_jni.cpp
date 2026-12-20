@@ -137,7 +137,7 @@ struct DirectState {
   std::atomic<bool> connected{false};
   std::atomic<bool> streaming{false};
   std::atomic<bool> smooth_pacing{false};
-  std::atomic<bool> front_buffer_want{true};
+  std::atomic<bool> front_buffer_want{false};
   std::atomic<bool> front_buffer_active{false};
   std::atomic<int> sock_fd{-1};
   std::mutex tx_mu;
@@ -642,6 +642,11 @@ static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
     /* 30 ms timeout so momentary heavy HEVC frames wait instead of causing IDR hitches */
     ssize_t in_idx = AMediaCodec_dequeueInputBuffer(codec, 30000);
     if (in_idx < 0) {
+      if (in_idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+        LOGW("decoder input fatal status=%zd gen=%u; exiting", in_idx, gen);
+        release_au(st, std::move(au));
+        break;
+      }
       st->drops.fetch_add(1, std::memory_order_relaxed);
       st->awaiting_keyframe.store(true, std::memory_order_release);
       send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 2, mono_us(), nullptr, 0);
@@ -768,6 +773,10 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
         LOGI("output format changed: %dx%d", w, h);
         AMediaFormat_delete(fmt);
       }
+    } else if (idx < 0 && idx != AMEDIACODEC_INFO_TRY_AGAIN_LATER &&
+               idx != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+      LOGW("decoder output fatal status=%zd gen=%u; exiting", idx, gen);
+      break;
     }
   }
   LOGI("decoder output thread exited gen=%u", gen);
@@ -1297,14 +1306,35 @@ Java_com_ps5disp_direct_DirectBridge_nativeShutdown(JNIEnv * /*env*/, jclass /*c
 extern "C" JNIEXPORT void JNICALL
 Java_com_ps5disp_direct_DirectBridge_nativeAttachSurface(JNIEnv *env, jclass /*cls*/,
                                                          jobject surface) {
-  std::lock_guard<std::mutex> lk(g_mu);
-  if (!g_st) return;
+  DirectState *st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_st;
+  }
+  if (!st) return;
   ANativeWindow *win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
-  std::lock_guard<std::mutex> clk(g_st->codec_mu);
-  stop_decoder_locked(g_st);
-  if (g_st->window) ANativeWindow_release(g_st->window);
-  g_st->window = win;
+  bool was_streaming = st->streaming.load(std::memory_order_acquire);
+  bool hevc = false, hdr = false;
+  uint32_t w = 0, h = 0, fps = 60;
+  std::vector<uint8_t> csd;
+  {
+    std::lock_guard<std::mutex> clk(st->codec_mu);
+    hevc = st->cfg_hevc;
+    hdr = st->cfg_hdr;
+    w = st->cfg_w;
+    h = st->cfg_h;
+    fps = st->cfg_fps;
+    csd = st->cfg_csd;
+    stop_decoder_locked(st);
+    if (st->window) ANativeWindow_release(st->window);
+    st->window = win;
+  }
   LOGI("surface attached=%d", win ? 1 : 0);
+  if (win && was_streaming && w > 0 && h > 0 && !csd.empty()) {
+    configure_decoder(st, hevc, hdr, w, h, fps, csd);
+    st->awaiting_keyframe.store(true, std::memory_order_release);
+    send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 5, mono_us(), nullptr, 0);
+  }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1422,25 +1452,6 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetFrontBuffer(JNIEnv * /*env*/,
   if (!st) return;
   st->front_buffer_want.store(enabled ? true : false, std::memory_order_release);
   LOGI("front_buffer_want=%d", enabled ? 1 : 0);
-  if (st->streaming.load(std::memory_order_acquire)) {
-    bool hevc = false, hdr = false;
-    uint32_t w = 0, h = 0, fps = 60;
-    std::vector<uint8_t> csd;
-    {
-      std::lock_guard<std::mutex> clk(st->codec_mu);
-      hevc = st->cfg_hevc;
-      hdr = st->cfg_hdr;
-      w = st->cfg_w;
-      h = st->cfg_h;
-      fps = st->cfg_fps;
-      csd = st->cfg_csd;
-    }
-    if (w > 0 && h > 0 && !csd.empty()) {
-      configure_decoder(st, hevc, hdr, w, h, fps, csd);
-      st->awaiting_keyframe.store(true, std::memory_order_release);
-      send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 4, mono_us(), nullptr, 0);
-    }
-  }
 }
 
 extern "C" JNIEXPORT void JNICALL

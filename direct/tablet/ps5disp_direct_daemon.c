@@ -470,6 +470,7 @@ static void client_close(struct direct_daemon *d) {
   d->streaming_active = 0;
   silicon_tune_set_streaming(&d->stune, 0);
   if (!d->pad_only_mode) {
+    ds_hidraw_stop_rumble(&d->ds);
     d->cfg.hidraw_forward = 0;
     ds_hidraw_set_grab(&d->ds, 0);
   }
@@ -562,14 +563,18 @@ static void handle_usb_rx(struct direct_daemon *d, struct ffs_aio *aio,
       d->last_host_info_len = rec_len;
       client_queue_bytes(d, buf + off, rec_len, 1);
     } else if (h.op == DIRECT_OP_PAD_OUTPUT) {
-      if (d->ds.hid_fd >= 0 && d->cfg.hidraw_forward) {
-        struct ps5disp_direct_pad_output po;
-        if (ps5disp_direct_decode_pad_output(buf + off + PS5DISP_DIRECT_HDR_SIZE,
-                                             h.payload_len, &po) == 0) {
-          ds_hidraw_send_output(&d->ds, &po, d->cfg.rumble_en,
-                                d->cfg.lightbar_en, d->cfg.triggers_en);
-        }
+      struct ps5disp_direct_pad_output po;
+      int decoded = (ps5disp_direct_decode_pad_output(
+                         buf + off + PS5DISP_DIRECT_HDR_SIZE,
+                         h.payload_len, &po) == 0);
+      if (d->ds.hid_fd >= 0 && d->cfg.hidraw_forward && decoded) {
+        ds_hidraw_send_output(&d->ds, &po, d->cfg.rumble_en,
+                              d->cfg.lightbar_en, d->cfg.triggers_en);
       } else {
+        if (d->ds.hid_fd >= 0 && d->ds.rumble_active && decoded &&
+            po.motor_heavy == 0 && po.motor_light == 0) {
+          ds_hidraw_stop_rumble(&d->ds);
+        }
         client_queue_bytes(d, buf + off, rec_len, 1);
       }
     } else if (h.op == DIRECT_OP_HELLO) {
@@ -623,6 +628,9 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
           } else if (sc.action == DIRECT_CTRL_STOP || sc.action == DIRECT_CTRL_PAD_ONLY) {
             d->streaming_active = 0;
             silicon_tune_set_streaming(&d->stune, 0);
+            if (sc.action == DIRECT_CTRL_STOP) {
+              ds_hidraw_stop_rumble(&d->ds);
+            }
           }
         }
       }
@@ -632,7 +640,12 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
     } else if (h.op == DIRECT_OP_DAEMON_CFG) {
       struct ps5disp_direct_daemon_cfg dc;
       if (ps5disp_direct_decode_daemon_cfg(pl, h.payload_len, &dc) == 0) {
+        uint8_t prev_fwd = d->cfg.hidraw_forward;
+        uint8_t prev_rumble = d->cfg.rumble_en;
         d->cfg = dc;
+        if ((prev_fwd && !dc.hidraw_forward) || (prev_rumble && !dc.rumble_en)) {
+          ds_hidraw_stop_rumble(&d->ds);
+        }
         ds_hidraw_set_grab(&d->ds, dc.hidraw_forward && dc.grab_evdev);
         LOG("daemon cfg: fwd=%u grab=%u rumble=%u light=%u trig=%u gyro=%u",
             dc.hidraw_forward, dc.grab_evdev, dc.rumble_en,
@@ -823,6 +836,7 @@ static int run_worker(void *ctx, int notify_fd) {
           send_daemon_status(&d);
         }
       } else if (!ep0_st.enabled && prev_en && rx_armed) {
+        ds_hidraw_stop_rumble(&d.ds);
         ffs_aio_cancel_all(&aio);
         rx_armed = 0;
         LOG("USB disabled; waiting for host");
@@ -831,6 +845,11 @@ static int run_worker(void *ctx, int notify_fd) {
     }
 
     uint64_t now = mono_ns();
+    if (d.ds.hid_fd >= 0 && d.ds.rumble_active &&
+        (now - d.ds.last_rumble_ns >= 1500000000ull)) {
+      ds_hidraw_stop_rumble(&d.ds);
+      LOG("rumble watchdog: auto-stopped stale rumble");
+    }
     silicon_tune_refresh(&d.stune, now);
     if (ds_hidraw_scan(&d.ds, now)) {
       if (d.cfg.hidraw_forward && d.cfg.grab_evdev) {

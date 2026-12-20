@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG(fmt, ...) fprintf(stderr, "ds-hidraw: " fmt "\n", ##__VA_ARGS__)
@@ -33,6 +34,12 @@
 #define DS_PS_TOUCHPAD 0x100000u
 
 extern uint32_t ps5disp_crc32_nibble(const void *data, size_t len);
+
+static uint64_t ds_mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static int16_t rd_le_i16(const uint8_t *p) {
   return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -73,6 +80,9 @@ static void release_grab(struct ds_hidraw *ds) {
 }
 
 void ds_hidraw_close(struct ds_hidraw *ds) {
+  if (ds->hid_fd >= 0) {
+    ds_hidraw_stop_rumble(ds);
+  }
   release_grab(ds);
   if (ds->hid_fd >= 0) {
     close(ds->hid_fd);
@@ -82,6 +92,10 @@ void ds_hidraw_close(struct ds_hidraw *ds) {
   ds->vid = 0;
   ds->pid = 0;
   ds->batt_pct = -1;
+  ds->rumble_active = 0;
+  ds->last_heavy = 0;
+  ds->last_light = 0;
+  ds->last_rumble_ns = 0;
   ds->name[0] = '\0';
   ds->dev_path[0] = '\0';
 }
@@ -324,32 +338,44 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
                           int lightbar_en,
                           int triggers_en) {
   if (ds->hid_fd < 0 || !po) return -1;
+  uint8_t heavy_val = rumble_en ? po->motor_heavy : 0;
+  uint8_t light_val = rumble_en ? po->motor_light : 0;
+  int send_rumble = rumble_en || ds->rumble_active;
+
   uint8_t valid0 = 0;
   uint8_t valid1 = 0;
-  if (rumble_en) valid0 |= 0x03u; /* compatible rumble + haptics select */
+  if (send_rumble) valid0 |= 0x03u; /* compatible rumble + haptics select */
   if (triggers_en) valid0 |= 0x0cu; /* R2 (0x04) + L2 (0x08) */
   if (lightbar_en) valid1 |= 0x04u; /* lightbar RGB */
   if (valid0 == 0 && valid1 == 0) return 0;
 
   if (ds->is_bt) {
+    /* Match Linux kernel hid-playstation.c struct dualsense_output_report_bt (78B):
+     *   [0]     = 0x31 (DS_OUTPUT_REPORT_BT)
+     *   [1]     = (seq << 4) | 0x00
+     *   [2]     = 0x10 (DS_OUTPUT_TAG)
+     *   [3..]   = struct dualsense_output_report_common
+     *   [74..77]= CRC-32 LE over [0xA2, buf[0..73]]
+     */
     uint8_t buf[78];
     memset(buf, 0, sizeof(buf));
     buf[0] = 0x31;
-    buf[1] = (uint8_t)(((ds->out_seq++ & 0x0fu) << 4) | 0x02u);
-    buf[2] = valid0;
-    buf[3] = valid1;
-    if (rumble_en) {
-      buf[4] = po->motor_light;
-      buf[5] = po->motor_heavy;
+    buf[1] = (uint8_t)((ds->out_seq++ & 0x0fu) << 4);
+    buf[2] = 0x10;
+    buf[3] = valid0;
+    buf[4] = valid1;
+    if (send_rumble) {
+      buf[5] = light_val; /* common.motor_right (light/high-freq) */
+      buf[6] = heavy_val; /* common.motor_left  (heavy/low-freq) */
     }
     if (triggers_en) {
-      memcpy(buf + 12, po->triggers + 12, 11); /* R2 */
-      memcpy(buf + 23, po->triggers + 1, 11);  /* L2 */
+      memcpy(buf + 13, po->triggers + 12, 11); /* R2: common + 10 */
+      memcpy(buf + 24, po->triggers + 1, 11);  /* L2: common + 21 */
     }
     if (lightbar_en) {
-      buf[46] = po->color_r;
-      buf[47] = po->color_g;
-      buf[48] = po->color_b;
+      buf[47] = po->color_r; /* common + 44 */
+      buf[48] = po->color_g; /* common + 45 */
+      buf[49] = po->color_b; /* common + 46 */
     }
     uint8_t crc_in[75];
     crc_in[0] = 0xa2;
@@ -366,17 +392,15 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
       }
       return -1;
     }
-    ds->out_reports++;
-    return 0;
   } else {
     uint8_t buf[48];
     memset(buf, 0, sizeof(buf));
     buf[0] = 0x02;
     buf[1] = valid0;
     buf[2] = valid1;
-    if (rumble_en) {
-      buf[3] = po->motor_light;
-      buf[4] = po->motor_heavy;
+    if (send_rumble) {
+      buf[3] = light_val;
+      buf[4] = heavy_val;
     }
     if (triggers_en) {
       memcpy(buf + 11, po->triggers + 12, 11);
@@ -394,7 +418,32 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
       }
       return -1;
     }
-    ds->out_reports++;
-    return 0;
   }
+
+  ds->out_reports++;
+  if (send_rumble) {
+    int now_active = (heavy_val > 0 || light_val > 0) ? 1 : 0;
+    if (heavy_val != ds->last_heavy || light_val != ds->last_light) {
+      LOG("hid-out: heavy=%u light=%u rgb=%u,%u,%u bt=%d",
+          heavy_val, light_val, po->color_r, po->color_g, po->color_b, ds->is_bt);
+    }
+    ds->rumble_active = now_active;
+    ds->last_heavy = heavy_val;
+    ds->last_light = light_val;
+    if (now_active) ds->last_rumble_ns = ds_mono_ns();
+  }
+  return 0;
+}
+
+int ds_hidraw_stop_rumble(struct ds_hidraw *ds) {
+  if (!ds || ds->hid_fd < 0) return 0;
+  struct ps5disp_direct_pad_output zero_po;
+  memset(&zero_po, 0, sizeof(zero_po));
+  zero_po.triggers[1] = 0x05;  /* L2 off */
+  zero_po.triggers[12] = 0x05; /* R2 off */
+  int rc = ds_hidraw_send_output(ds, &zero_po, 1, 0, 1);
+  ds->rumble_active = 0;
+  ds->last_heavy = 0;
+  ds->last_light = 0;
+  return rc;
 }

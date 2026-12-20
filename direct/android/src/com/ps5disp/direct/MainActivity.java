@@ -63,7 +63,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mHudOnStart = true;
     private boolean mSmoothPacing = false;
     private boolean mHdrEnable = false;
-    private boolean mFrontBuffer = true;
+    private boolean mFrontBuffer = false;
     private boolean mAutoConnect = false;
     private int mSelectedUserId = 0;  // 0 = Auto
     private String mPs5Ip = "192.168.1.10";
@@ -207,7 +207,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mHudOnStart = mPrefs.getBoolean("hud_on_start", true);
         mSmoothPacing = mPrefs.getBoolean("smooth_pacing", false);
         mHdrEnable = mPrefs.getBoolean("hdr_enable", false);
-        mFrontBuffer = mPrefs.getBoolean("front_buffer", true);
+        mFrontBuffer = mPrefs.getBoolean("front_buffer", false);
         mAutoConnect = mPrefs.getBoolean("auto_connect", false);
         mSelectedUserId = mPrefs.getInt("user_id", 0);
         mPs5Ip = mPrefs.getString("ps5_ip", "192.168.1.10");
@@ -1122,6 +1122,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
             savePrefs();
             refreshQuickPanelState();
+            if (mInStream) {
+                recreateSurfaceView();
+            }
         });
         LinearLayout tRow3 = new LinearLayout(this);
         tRow3.setOrientation(LinearLayout.HORIZONTAL);
@@ -1308,9 +1311,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             getWindow().setColorMode(ActivityInfo.COLOR_MODE_DEFAULT);
         }
         mStreamLayer.setVisibility(View.GONE);
+        recreateSurfaceView();
         mLauncherScroll.setVisibility(View.VISIBLE);
         applySystemBars(false);
         refreshStartButtonState();
+    }
+
+    private void recreateSurfaceView() {
+        if (mStreamLayer == null) return;
+        if (mSurfaceView != null) {
+            try { mSurfaceView.getHolder().removeCallback(this); } catch (Throwable ignored) {}
+            mStreamLayer.removeView(mSurfaceView);
+        }
+        mSurfaceReady = false;
+        mSurfaceView = new SurfaceView(this);
+        mSurfaceView.getHolder().addCallback(this);
+        mStreamLayer.addView(mSurfaceView, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private void commitPs5IpFromField() {

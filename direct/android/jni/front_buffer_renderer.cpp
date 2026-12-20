@@ -8,6 +8,7 @@
 #include <android/log.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
@@ -38,6 +39,15 @@
 #endif
 #ifndef EGL_CONTEXT_PRIORITY_HIGH_IMG
 #define EGL_CONTEXT_PRIORITY_HIGH_IMG 0x3101
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_FD_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
+#endif
+#ifndef EGL_NO_SYNC_KHR
+#define EGL_NO_SYNC_KHR ((EGLSyncKHR)0)
 #endif
 
 namespace {
@@ -86,14 +96,15 @@ void main() {
 
 static const char *kFragSrc = R"GLSL(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 in vec2 vUv;
 uniform samplerExternalOES uTex;
-uniform vec4 uCrop; /* x0, y0, scale_x, scale_y */
+uniform vec4 uCrop;  /* x0, y0, scale_x, scale_y */
+uniform vec4 uClamp; /* u_min, v_min, u_max, v_max */
 out vec4 fragColor;
 void main() {
-  vec2 uv = uCrop.xy + vUv * uCrop.zw;
-  fragColor = texture(uTex, uv);
+  vec2 uv = clamp(uCrop.xy + vUv * uCrop.zw, uClamp.xy, uClamp.zw);
+  fragColor = vec4(texture(uTex, uv).rgb, 1.0);
 }
 )GLSL";
 
@@ -170,6 +181,9 @@ using FnGetNativeClientBufferANDROID = EGLClientBuffer (*)(const AHardwareBuffer
 using FnCreateImageKHR = EGLImageKHR (*)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *);
 using FnDestroyImageKHR = EGLBoolean (*)(EGLDisplay, EGLImageKHR);
 using FnEGLImageTargetTexture2DOES = void (*)(GLenum, GLeglImageOES);
+using FnCreateSyncKHR = EGLSyncKHR (*)(EGLDisplay, EGLenum, const EGLint *);
+using FnDestroySyncKHR = EGLBoolean (*)(EGLDisplay, EGLSyncKHR);
+using FnWaitSyncKHR = EGLint (*)(EGLDisplay, EGLSyncKHR, EGLint);
 
 } /* namespace */
 
@@ -308,6 +322,20 @@ void FrontBufferRenderer::glThreadMain() {
       eglGetProcAddress("eglDestroyImageKHR"));
   auto fnTargetTex = reinterpret_cast<FnEGLImageTargetTexture2DOES>(
       eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+  bool has_native_fence = has_ext(exts, "EGL_ANDROID_native_fence_sync") &&
+                          has_ext(exts, "EGL_KHR_wait_sync");
+  auto fnCreateSync = has_native_fence
+      ? reinterpret_cast<FnCreateSyncKHR>(eglGetProcAddress("eglCreateSyncKHR"))
+      : nullptr;
+  auto fnDestroySync = has_native_fence
+      ? reinterpret_cast<FnDestroySyncKHR>(eglGetProcAddress("eglDestroySyncKHR"))
+      : nullptr;
+  auto fnWaitSync = has_native_fence
+      ? reinterpret_cast<FnWaitSyncKHR>(eglGetProcAddress("eglWaitSyncKHR"))
+      : nullptr;
+  if (!fnCreateSync || !fnDestroySync || !fnWaitSync) {
+    has_native_fence = false;
+  }
   if (!fnGetNCB || !fnCreateImg || !fnDestroyImg || !fnTargetTex) {
     FBL_W("FrontBuffer: EGLImage proc lookup failed");
     eglTerminate(dpy);
@@ -404,6 +432,7 @@ void FrontBufferRenderer::glThreadMain() {
   }
   GLint loc_tex = glGetUniformLocation(prog, "uTex");
   GLint loc_crop = glGetUniformLocation(prog, "uCrop");
+  GLint loc_clamp = glGetUniformLocation(prog, "uClamp");
   GLuint vao = 0, tex = 0;
   glGenVertexArrays(1, &vao);
   glGenTextures(1, &tex);
@@ -417,20 +446,23 @@ void FrontBufferRenderer::glThreadMain() {
   glBindVertexArray(vao);
   glUniform1i(loc_tex, 0);
   glActiveTexture(GL_TEXTURE0);
+  glDisable(GL_SCISSOR_TEST);
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
+  glFinish();
   /* Hand initial front buffer to HWC so auto-refresh latches directly from it. */
   eglSwapBuffers(dpy, surf);
 
   EGLint sw = 0, sh = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &sw);
   eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh);
-  FBL_I("FrontBufferRenderer active (EGL_SINGLE_BUFFER=1 auto_refresh=1 surf=%dx%d vid=%dx%d prio_hi=%d)",
-        sw, sh, vid_w_, vid_h_, has_prio ? 1 : 0);
+  FBL_I("FrontBufferRenderer active (EGL_SINGLE_BUFFER=1 auto_refresh=1 surf=%dx%d vid=%dx%d prio_hi=%d fence_sync=%d)",
+        sw, sh, vid_w_, vid_h_, has_prio ? 1 : 0, has_native_fence ? 1 : 0);
   signal_init(true);
 
   int last_sw = -1, last_sh = -1;
   int vp_x = 0, vp_y = 0, vp_w = sw, vp_h = sh;
+  bool logged_first_frame = false;
   const EGLint img_attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
 
   while (true) {
@@ -442,22 +474,63 @@ void FrontBufferRenderer::glThreadMain() {
     }
 
     AImage *img = nullptr;
-    media_status_t ar = AImageReader_acquireLatestImage(reader_, &img);
-    if (ar != AMEDIA_OK || !img) continue;
+    int fence_fd = -1;
+    media_status_t ar = AImageReader_acquireLatestImageAsync(reader_, &img, &fence_fd);
+    if (ar != AMEDIA_OK || !img) {
+      if (fence_fd >= 0) close(fence_fd);
+      continue;
+    }
 
     AHardwareBuffer *hb = nullptr;
     if (AImage_getHardwareBuffer(img, &hb) == AMEDIA_OK && hb) {
       int32_t iw = vid_w_, ih = vid_h_;
       AImage_getWidth(img, &iw);
       AImage_getHeight(img, &ih);
+      AHardwareBuffer_Desc desc{};
+      AHardwareBuffer_describe(hb, &desc);
+      int buf_w = (desc.width > 0) ? static_cast<int>(desc.width) : iw;
+      int buf_h = (desc.height > 0) ? static_cast<int>(desc.height) : ih;
+      if (buf_w <= 0) buf_w = vid_w_;
+      if (buf_h <= 0) buf_h = vid_h_;
+
       AImageCropRect crop{0, 0, iw, ih};
       AImage_getCropRect(img, &crop);
-      float x0 = (iw > 0) ? (static_cast<float>(crop.left) / static_cast<float>(iw)) : 0.0f;
-      float y0 = (ih > 0) ? (static_cast<float>(crop.top) / static_cast<float>(ih)) : 0.0f;
-      float sx = (iw > 0 && crop.right > crop.left)
-          ? (static_cast<float>(crop.right - crop.left) / static_cast<float>(iw)) : 1.0f;
-      float sy = (ih > 0 && crop.bottom > crop.top)
-          ? (static_cast<float>(crop.bottom - crop.top) / static_cast<float>(ih)) : 1.0f;
+      if (crop.left < 0) crop.left = 0;
+      if (crop.top < 0) crop.top = 0;
+      if (crop.right <= crop.left || crop.right > buf_w) crop.right = (iw > 0 && iw <= buf_w) ? iw : buf_w;
+      if (crop.bottom <= crop.top || crop.bottom > buf_h) crop.bottom = (ih > 0 && ih <= buf_h) ? ih : buf_h;
+
+      float x0 = static_cast<float>(crop.left) / static_cast<float>(buf_w);
+      float y0 = static_cast<float>(crop.top) / static_cast<float>(buf_h);
+      float sx = static_cast<float>(crop.right - crop.left) / static_cast<float>(buf_w);
+      float sy = static_cast<float>(crop.bottom - crop.top) / static_cast<float>(buf_h);
+      float u_min = (static_cast<float>(crop.left) + 1.0f) / static_cast<float>(buf_w);
+      float u_max = (static_cast<float>(crop.right) - 1.0f) / static_cast<float>(buf_w);
+      float v_min = (static_cast<float>(crop.top) + 1.0f) / static_cast<float>(buf_h);
+      float v_max = (static_cast<float>(crop.bottom) - 1.0f) / static_cast<float>(buf_h);
+      if (u_min > u_max) { u_min = x0; u_max = x0 + sx; }
+      if (v_min > v_max) { v_min = y0; v_max = y0 + sy; }
+
+      if (fence_fd >= 0) {
+        if (has_native_fence) {
+          EGLint sync_attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence_fd, EGL_NONE};
+          EGLSyncKHR sync = fnCreateSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attrs);
+          if (sync != EGL_NO_SYNC_KHR) {
+            /* EGL takes ownership of fence_fd on success. */
+            fence_fd = -1;
+            fnWaitSync(dpy, sync, 0);
+            fnDestroySync(dpy, sync);
+          }
+        }
+        if (fence_fd >= 0) {
+          struct pollfd pfd{};
+          pfd.fd = fence_fd;
+          pfd.events = POLLIN;
+          poll(&pfd, 1, 16);
+          close(fence_fd);
+          fence_fd = -1;
+        }
+      }
 
       EGLClientBuffer cbuf = fnGetNCB(hb);
       EGLImageKHR eimg = cbuf
@@ -470,16 +543,27 @@ void FrontBufferRenderer::glThreadMain() {
         if (sw != last_sw || sh != last_sh) {
           last_sw = sw;
           last_sh = sh;
+          glDisable(GL_SCISSOR_TEST);
           glViewport(0, 0, sw, sh);
           glClear(GL_COLOR_BUFFER_BIT);
-          int cw = (crop.right > crop.left) ? (crop.right - crop.left) : vid_w_;
-          int ch = (crop.bottom > crop.top) ? (crop.bottom - crop.top) : vid_h_;
+          int cw = crop.right - crop.left;
+          int ch = crop.bottom - crop.top;
           compute_viewport(sw, sh, cw, ch, &vp_x, &vp_y, &vp_w, &vp_h);
         }
+        if (!logged_first_frame) {
+          logged_first_frame = true;
+          FBL_I("FrontBuffer first frame: aimage=%dx%d ahb=%ux%u stride=%u crop=(%d,%d)-(%d,%d) vp=(%d,%d %dx%d) fence_sync=%d",
+                iw, ih, desc.width, desc.height, desc.stride,
+                crop.left, crop.top, crop.right, crop.bottom,
+                vp_x, vp_y, vp_w, vp_h, has_native_fence ? 1 : 0);
+        }
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(vp_x, vp_y, vp_w, vp_h);
         glViewport(vp_x, vp_y, vp_w, vp_h);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
         fnTargetTex(GL_TEXTURE_EXTERNAL_OES, reinterpret_cast<GLeglImageOES>(eimg));
         glUniform4f(loc_crop, x0, y0, sx, sy);
+        glUniform4f(loc_clamp, u_min, v_min, u_max, v_max);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glFinish();
         uint64_t dt = fb_mono_us() - t0;
@@ -491,12 +575,16 @@ void FrontBufferRenderer::glThreadMain() {
         fnDestroyImg(dpy, eimg);
       }
     }
+    if (fence_fd >= 0) close(fence_fd);
     AImage_delete(img);
   }
 
   glDeleteTextures(1, &tex);
   glDeleteVertexArrays(1, &vao);
   glDeleteProgram(prog);
+  eglSurfaceAttrib(dpy, surf, EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID, EGL_FALSE);
+  eglSurfaceAttrib(dpy, surf, EGL_RENDER_BUFFER, EGL_BACK_BUFFER);
+  eglSwapBuffers(dpy, surf);
   eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   eglDestroySurface(dpy, surf);
   eglDestroyContext(dpy, ctx);

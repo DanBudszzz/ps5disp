@@ -19,6 +19,10 @@ struct ds_hidraw {
   uint16_t vid;
   uint16_t pid;
   int batt_pct;
+  int rumble_active;
+  uint8_t last_heavy;
+  uint8_t last_light;
+  uint64_t last_rumble_ns;
   char name[96];
   char dev_path[64];
   uint64_t tx_reports;
@@ -45,6 +49,8 @@ int ds_hidraw_send_output(struct ds_hidraw *ds,
                           int rumble_en,
                           int lightbar_en,
                           int triggers_en);
+/* Immediately zeroes both rumble motors and resets adaptive triggers to off. */
+int ds_hidraw_stop_rumble(struct ds_hidraw *ds);
 
 #ifdef __cplusplus
 }

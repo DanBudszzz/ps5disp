@@ -225,6 +225,9 @@ struct direct_ctx {
   uint8_t last_light;
   uint8_t last_r, last_g, last_b;
   uint8_t last_triggers[24];
+  uint32_t last_out_flag_a;
+  uint8_t last_out_flags[2];
+  uint64_t last_out_log_ns;
   uint64_t last_out_poll_ns;
   uint64_t last_out_send_ns;
   uint64_t usb_errors;
@@ -694,6 +697,23 @@ static void poll_pad_output(struct direct_ctx *c, uint64_t now_ns) {
   ps_pad_output out;
   memset(&out, 0, sizeof(out));
   if (ps_pad_read_output(c->pad, &out) != 0) return;
+  int meta_changed = !c->last_out_valid ||
+                     out.motors[0] != c->last_heavy ||
+                     out.motors[1] != c->last_light ||
+                     out.flag_a != c->last_out_flag_a ||
+                     out.flags[0] != c->last_out_flags[0] ||
+                     out.flags[1] != c->last_out_flags[1];
+  if (meta_changed && (now_ns - c->last_out_log_ns >= 250000000ull)) {
+    LOG("pad_out: flag_a=0x%x flags=%02x,%02x motors=%u,%u rgb=%u,%u,%u flag_b=0x%x",
+        out.flag_a, out.flags[0], out.flags[1],
+        out.motors[0], out.motors[1],
+        out.color[0], out.color[1], out.color[2],
+        out.flag_b);
+    c->last_out_log_ns = now_ns;
+    c->last_out_flag_a = out.flag_a;
+    c->last_out_flags[0] = out.flags[0];
+    c->last_out_flags[1] = out.flags[1];
+  }
   int changed = !c->last_out_valid ||
                 out.motors[0] != c->last_heavy ||
                 out.motors[1] != c->last_light ||
@@ -701,7 +721,10 @@ static void poll_pad_output(struct direct_ctx *c, uint64_t now_ns) {
                 out.color[1] != c->last_g ||
                 out.color[2] != c->last_b ||
                 memcmp(out.triggers, c->last_triggers, 24) != 0;
-  if (changed || (now_ns - c->last_out_send_ns >= 2000000000ull)) {
+  uint64_t keepalive_ns = (out.motors[0] == 0 && out.motors[1] == 0)
+                              ? 2000000000ull
+                              : 800000000ull;
+  if (changed || (now_ns - c->last_out_send_ns >= keepalive_ns)) {
     struct ps5disp_direct_pad_output po;
     memset(&po, 0, sizeof(po));
     po.motor_heavy = out.motors[0];
