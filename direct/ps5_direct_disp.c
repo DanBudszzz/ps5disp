@@ -454,8 +454,10 @@ static void apply_start_stream(struct direct_ctx *c,
   c->bitrate_mbps = mbps;
 
   uint32_t avg_bps = mbps * 1000000u;
-  uint32_t peak_bps = avg_bps + avg_bps / 2u;
-  if (peak_bps > 150000000u) peak_bps = 150000000u;
+  uint32_t peak_bps = avg_bps + avg_bps / 8u; /* tight 1.125x VBV cap prevents decoder tail spikes */
+  uint32_t peak_cap = want_1440p ? 120000000u : 95000000u;
+  if (peak_bps > peak_cap) peak_bps = peak_cap;
+  if (peak_bps < avg_bps) peak_bps = avg_bps;
 
   int is_hevc = want_hevc;
   int is_hdr = 0;
@@ -493,9 +495,9 @@ static void apply_start_stream(struct direct_ctx *c,
   c->need_config = 1;
   c->need_keyframe = 1;
   c->need_host_info = 1;
-  LOG("Avcap2 LIVE: %s%s %ux%u@60 %u Mbps audio_pcm=%d csd=%zuB pad=%d",
+  LOG("Avcap2 LIVE: %s%s %ux%u@60 %u Mbps (avg=%u peak=%u) audio_pcm=%d csd=%zuB pad=%d",
       c->is_hevc ? "HEVC" : "H.264", c->is_hdr ? "10(HDR)" : "",
-      c->width, c->height, c->bitrate_mbps,
+      c->width, c->height, c->bitrate_mbps, avg_bps, peak_bps,
       c->audio_ok, c->csd_len, c->pad ? 1 : 0);
 }
 

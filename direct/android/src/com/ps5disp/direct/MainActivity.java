@@ -121,7 +121,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private TextView mPadAdapterBtn;
     private TextView[] mCodecBtns = new TextView[2];
     private TextView[] mResBtns = new TextView[2];
-    private final int[] mBitrates = new int[]{40, 60, 70, 85, 100};
+    private final int[] mBitrates = new int[]{40, 55, 65, 70, 85};
     private TextView[] mBitrateBtns = new TextView[5];
     private LinearLayout mProfileRow;
 
@@ -129,7 +129,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private TextView mQpStatsLine;
     private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn, mQpFbBtn;
     private TextView[] mQpBrBtns = new TextView[3];
-    private final int[] mQpBrVals = new int[]{40, 70, 100};
+    private final int[] mQpBrVals = new int[]{40, 60, 70};
 
     private long mLastBackPressMs = 0;
     private OnBackInvokedCallback mBackCallback;
@@ -199,7 +199,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mCodec = mPrefs.getInt("codec", 1);
         mResMode = mPrefs.getInt("res_mode", 4);
         mBitrateMbps = mPrefs.getInt("bitrate_mbps", 70);
-        if (mBitrateMbps > 100 || mBitrateMbps < 40) mBitrateMbps = 70;
+        if (mBitrateMbps > 85 || mBitrateMbps < 40) mBitrateMbps = 70;
         mAudioEnable = mPrefs.getBoolean("audio_enable", true);
         mRumbleEnable = mPrefs.getBoolean("rumble_enable", true);
         mLightbarEnable = mPrefs.getBoolean("lightbar_enable", true);
@@ -212,6 +212,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mSelectedUserId = mPrefs.getInt("user_id", 0);
         mPs5Ip = mPrefs.getString("ps5_ip", "192.168.1.10");
         if (mPs5Ip == null || mPs5Ip.trim().isEmpty()) mPs5Ip = "192.168.1.10";
+        if (mPrefs.getInt("opt_rev", 0) < 1) {
+            mSmoothPacing = false;
+            mFrontBuffer = false;
+            if (mBitrateMbps > 70) mBitrateMbps = 70;
+            mPrefs.edit()
+                .putBoolean("smooth_pacing", mSmoothPacing)
+                .putBoolean("front_buffer", mFrontBuffer)
+                .putInt("bitrate_mbps", mBitrateMbps)
+                .putInt("opt_rev", 1)
+                .apply();
+        }
     }
 
     private void savePrefs() {
@@ -632,7 +643,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         right.addView(brSeg);
 
         TextView brNote = new TextView(this);
-        brNote.setText("70 Mbps rated max on Snapdragon 7s Gen 2 low-latency decoder.");
+        brNote.setText("70 Mbps max recommended for zero-stutter Snapdragon 7s Gen 2 decode.");
         brNote.setTextColor(Theme.COOL_DIM);
         brNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         LinearLayout.LayoutParams bnLp = new LinearLayout.LayoutParams(

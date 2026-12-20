@@ -708,7 +708,7 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
           int64_t frame_step = (P < 11000000LL) ? (2 * P) : P;
           int64_t v_ref = st->vsync_present_ns.load(std::memory_order_relaxed);
           int64_t lead = st->vsync_lead_ns.load(std::memory_order_relaxed);
-          int64_t min_present = now_ns + 500000LL + lead;
+          int64_t min_present = now_ns + 500000LL + (lead / 2);
           int64_t v_earliest = v_ref;
           if (v_earliest < min_present) {
             int64_t k = (min_present - v_earliest + P - 1) / P;
@@ -719,15 +719,14 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
             }
           }
           int64_t target_vsync = v_earliest;
-          if (last_target_vsync_ns != 0 &&
-              v_earliest >= last_target_vsync_ns &&
-              v_earliest <= last_target_vsync_ns + 3 * frame_step) {
+          if (last_target_vsync_ns != 0) {
             int64_t ideal = last_target_vsync_ns + frame_step;
-            if (ideal >= v_earliest && ideal <= v_earliest + P) {
+            if (ideal >= min_present - (P / 3) && ideal <= v_earliest + frame_step) {
               target_vsync = ideal;
             }
           }
-          render_ns = target_vsync - (P / 4);
+          render_ns = target_vsync;
+          if (render_ns > now_ns + frame_step) render_ns = now_ns + frame_step;
           if (render_ns < now_ns) render_ns = now_ns;
           last_target_vsync_ns = target_vsync;
           pace_stamp_ns = target_vsync;

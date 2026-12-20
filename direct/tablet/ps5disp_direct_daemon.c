@@ -37,7 +37,11 @@
 #define SILICON_CPU4_MIN_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq"
 #define SILICON_CPU4_MAX_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq"
 #define SILICON_CPU4_AVAIL_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_available_frequencies"
-#define SILICON_CPU4_BOOST_FREQ "1651200"
+#define SILICON_CPU4_BOOST_FREQ "1900800"
+#define SILICON_CPU0_MIN_FREQ_PATH "/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq"
+#define SILICON_CPU0_MAX_FREQ_PATH "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
+#define SILICON_CPU0_AVAIL_FREQ_PATH "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies"
+#define SILICON_CPU0_BOOST_FREQ "1324800"
 
 struct silicon_tune {
   int saved_tcp_low_lat;
@@ -46,6 +50,13 @@ struct silicon_tune {
   char boost_cpu4_freq[32];
   int have_cpu4_min;
   int cpu4_boosted;
+  char saved_cpu0_min[32];
+  char boost_cpu0_freq[32];
+  int have_cpu0_min;
+  int cpu0_boosted;
+  pid_t irqbal_pid;
+  int irqbal_paused;
+  int streaming_want;
   int irq_dwc3;
   int irq_vidc;
   char saved_dwc3_aff[32];
@@ -196,6 +207,76 @@ static void silicon_tune_irq(int irq, const char *hex_aff, unsigned int cpu_mask
   }
 }
 
+static void pin_app_ps5_threads(unsigned int mask) {
+  int app_pid = find_cmdline_pid("com.ps5disp.direct");
+  if (app_pid <= 0) return;
+  char tpath[96];
+  snprintf(tpath, sizeof(tpath), "/proc/%d/task", app_pid);
+  DIR *dir = opendir(tpath);
+  if (!dir) return;
+  struct dirent *de;
+  while ((de = readdir(dir)) != NULL) {
+    if (!isdigit((unsigned char)de->d_name[0])) continue;
+    char cpath[128], comm[64];
+    snprintf(cpath, sizeof(cpath), "%s/%s/comm", tpath, de->d_name);
+    if (read_sys_str(cpath, comm, sizeof(comm)) <= 0) continue;
+    if (strncmp(comm, "ps5-", 4) == 0) {
+      pid_t tid = (pid_t)strtol(de->d_name, NULL, 10);
+      pin_pid_mask(tid, mask);
+    }
+  }
+  closedir(dir);
+}
+
+static void pick_boost_freq(const char *avail_path, const char *max_path,
+                            const char *preferred, int pct_num, int pct_den,
+                            char *out, size_t out_cap) {
+  snprintf(out, out_cap, "%s", preferred);
+  char avail[512], maxb[32];
+  if (read_sys_str(avail_path, avail, sizeof(avail)) > 0 &&
+      strstr(avail, preferred) == NULL &&
+      read_sys_str(max_path, maxb, sizeof(maxb)) > 0) {
+    long target = (strtol(maxb, NULL, 10) * pct_num) / pct_den;
+    long best = 0, best_diff = 0x7fffffffL;
+    char *p = avail;
+    while (*p) {
+      while (*p == ' ' || *p == '\t') p++;
+      if (!isdigit((unsigned char)*p)) break;
+      long f = strtol(p, &p, 10);
+      long diff = (f >= target) ? (f - target) : (target - f);
+      if (best == 0 || diff < best_diff) {
+        best = f;
+        best_diff = diff;
+      }
+    }
+    if (best > 0) snprintf(out, out_cap, "%ld", best);
+  }
+}
+
+static void irqbalance_set_paused(struct silicon_tune *st, int pause) {
+  if (pause) {
+    if (st->irqbal_paused) return;
+    int pid = find_comm_pid("msm_irqbalance", 0);
+    if (pid > 0 && kill((pid_t)pid, SIGSTOP) == 0) {
+      st->irqbal_pid = (pid_t)pid;
+      st->irqbal_paused = 1;
+      LOG("silicon tune: paused msm_irqbalance pid=%d", pid);
+    }
+  } else {
+    if (!st->irqbal_paused) return;
+    pid_t p = st->irqbal_pid > 0 ? st->irqbal_pid
+                                 : (pid_t)find_comm_pid("msm_irqbalance", 0);
+    if (p > 0) {
+      kill(p, SIGCONT);
+      LOG("silicon tune: resumed msm_irqbalance pid=%d", (int)p);
+    }
+    st->irqbal_paused = 0;
+    st->irqbal_pid = 0;
+  }
+}
+
+static void silicon_tune_refresh(struct silicon_tune *st, uint64_t now_ns);
+
 static void silicon_tune_init(struct silicon_tune *st) {
   memset(st, 0, sizeof(*st));
   st->irq_dwc3 = -1;
@@ -220,33 +301,20 @@ static void silicon_tune_init(struct silicon_tune *st) {
     write_sys_str(SILICON_TCP_LOW_LAT_PATH, "1");
   }
 
-  /* Save cpu4 scaling_min_freq & pick optimal ~70% boost freq dynamically. */
+  /* Save cpu4 & cpu0 scaling_min_freq & pick optimal boost freqs dynamically. */
   if (read_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min,
                    sizeof(st->saved_cpu4_min)) > 0) {
     st->have_cpu4_min = 1;
-    snprintf(st->boost_cpu4_freq, sizeof(st->boost_cpu4_freq), "%s", SILICON_CPU4_BOOST_FREQ);
-    char avail[512], maxb[32];
-    if (read_sys_str(SILICON_CPU4_AVAIL_FREQ_PATH, avail, sizeof(avail)) > 0) {
-      if (strstr(avail, SILICON_CPU4_BOOST_FREQ) == NULL &&
-          read_sys_str(SILICON_CPU4_MAX_FREQ_PATH, maxb, sizeof(maxb)) > 0) {
-        long target = (strtol(maxb, NULL, 10) * 7) / 10;
-        long best = 0, best_diff = 0x7fffffffL;
-        char *p = avail;
-        while (*p) {
-          while (*p == ' ' || *p == '\t') p++;
-          if (!isdigit((unsigned char)*p)) break;
-          long f = strtol(p, &p, 10);
-          long diff = (f >= target) ? (f - target) : (target - f);
-          if (best == 0 || diff < best_diff) {
-            best = f;
-            best_diff = diff;
-          }
-        }
-        if (best > 0) {
-          snprintf(st->boost_cpu4_freq, sizeof(st->boost_cpu4_freq), "%ld", best);
-        }
-      }
-    }
+    pick_boost_freq(SILICON_CPU4_AVAIL_FREQ_PATH, SILICON_CPU4_MAX_FREQ_PATH,
+                    SILICON_CPU4_BOOST_FREQ, 8, 10,
+                    st->boost_cpu4_freq, sizeof(st->boost_cpu4_freq));
+  }
+  if (read_sys_str(SILICON_CPU0_MIN_FREQ_PATH, st->saved_cpu0_min,
+                   sizeof(st->saved_cpu0_min)) > 0) {
+    st->have_cpu0_min = 1;
+    pick_boost_freq(SILICON_CPU0_AVAIL_FREQ_PATH, SILICON_CPU0_MAX_FREQ_PATH,
+                    SILICON_CPU0_BOOST_FREQ, 68, 100,
+                    st->boost_cpu0_freq, sizeof(st->boost_cpu0_freq));
   }
 
   st->irq_dwc3 = find_irq_by_name("dwc3");
@@ -261,32 +329,76 @@ static void silicon_tune_init(struct silicon_tune *st) {
     if (hw_pid > 0) pin_process_tasks((pid_t)hw_pid, 0xf0u, &hwcodec_tasks);
   }
   LOG("silicon tune: ncpu=%ld fifo_rc=%d mlock_rc=%d dwc3_irq=%d(tid=%d->cpu4) "
-      "vidc_irq=%d(tid=%d->cpu5) hwcodec_pinned=%d tcp_ll=1 cpu4_saved=%s",
+      "vidc_irq=%d(tid=%d->cpu5) hwcodec_pinned=%d tcp_ll=1 cpu4_saved=%s cpu0_saved=%s",
       st->ncpus, fifo_rc, mlock_rc, st->irq_dwc3, dwc3_tid,
       st->irq_vidc, vidc_tid, hwcodec_tasks,
-      st->have_cpu4_min ? st->saved_cpu4_min : "n/a");
+      st->have_cpu4_min ? st->saved_cpu4_min : "n/a",
+      st->have_cpu0_min ? st->saved_cpu0_min : "n/a");
 }
 
 static void silicon_tune_set_streaming(struct silicon_tune *st, int active) {
-  if (!st->have_cpu4_min) return;
-  if (active && !st->cpu4_boosted) {
-    const char *bf = st->boost_cpu4_freq[0] ? st->boost_cpu4_freq : SILICON_CPU4_BOOST_FREQ;
-    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, bf) == 0) {
-      st->cpu4_boosted = 1;
-      LOG("silicon tune: cpu4 scaling_min_freq boosted -> %s", bf);
+  st->streaming_want = active ? 1 : 0;
+  if (active) {
+    irqbalance_set_paused(st, 1);
+    if (st->have_cpu4_min && !st->cpu4_boosted) {
+      const char *bf = st->boost_cpu4_freq[0] ? st->boost_cpu4_freq : SILICON_CPU4_BOOST_FREQ;
+      if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, bf) == 0) {
+        st->cpu4_boosted = 1;
+        LOG("silicon tune: cpu4 scaling_min_freq boosted -> %s", bf);
+      }
     }
-  } else if (!active && st->cpu4_boosted) {
-    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min) == 0) {
-      st->cpu4_boosted = 0;
-      LOG("silicon tune: cpu4 scaling_min_freq restored -> %s", st->saved_cpu4_min);
+    if (st->have_cpu0_min && !st->cpu0_boosted) {
+      const char *bf0 = st->boost_cpu0_freq[0] ? st->boost_cpu0_freq : SILICON_CPU0_BOOST_FREQ;
+      if (write_sys_str(SILICON_CPU0_MIN_FREQ_PATH, bf0) == 0) {
+        st->cpu0_boosted = 1;
+        LOG("silicon tune: cpu0 scaling_min_freq boosted -> %s", bf0);
+      }
     }
+    st->last_refresh_ns = 0;
+    silicon_tune_refresh(st, 0);
+  } else {
+    if (st->have_cpu4_min && st->cpu4_boosted) {
+      if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min) == 0) {
+        st->cpu4_boosted = 0;
+        LOG("silicon tune: cpu4 scaling_min_freq restored -> %s", st->saved_cpu4_min);
+      }
+    }
+    if (st->have_cpu0_min && st->cpu0_boosted) {
+      if (write_sys_str(SILICON_CPU0_MIN_FREQ_PATH, st->saved_cpu0_min) == 0) {
+        st->cpu0_boosted = 0;
+        LOG("silicon tune: cpu0 scaling_min_freq restored -> %s", st->saved_cpu0_min);
+      }
+    }
+    irqbalance_set_paused(st, 0);
   }
 }
 
 static void silicon_tune_refresh(struct silicon_tune *st, uint64_t now_ns) {
   if (st->ncpus < 8) return;
-  if (st->last_refresh_ns != 0 && now_ns - st->last_refresh_ns < 5000000000ull) return;
+  uint64_t interval_ns = st->streaming_want ? 2000000000ull : 5000000000ull;
+  if (now_ns != 0 && st->last_refresh_ns != 0 && now_ns - st->last_refresh_ns < interval_ns) return;
   st->last_refresh_ns = now_ns;
+
+  /* Re-pin self to big cores 4..7 in case Android/HyperOS reset affinity to ff. */
+  pin_pid_mask(0, 0xf0u);
+
+  if (st->streaming_want) {
+    irqbalance_set_paused(st, 1);
+    char cur[32];
+    if (st->have_cpu4_min) {
+      const char *bf = st->boost_cpu4_freq[0] ? st->boost_cpu4_freq : SILICON_CPU4_BOOST_FREQ;
+      if (read_sys_str(SILICON_CPU4_MIN_FREQ_PATH, cur, sizeof(cur)) > 0 && strcmp(cur, bf) != 0) {
+        write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, bf);
+      }
+    }
+    if (st->have_cpu0_min) {
+      const char *bf0 = st->boost_cpu0_freq[0] ? st->boost_cpu0_freq : SILICON_CPU0_BOOST_FREQ;
+      if (read_sys_str(SILICON_CPU0_MIN_FREQ_PATH, cur, sizeof(cur)) > 0 && strcmp(cur, bf0) != 0) {
+        write_sys_str(SILICON_CPU0_MIN_FREQ_PATH, bf0);
+      }
+    }
+  }
+
   /* Re-discover dwc3 IRQ in case cable replug re-spawned the threaded IRQ. */
   if (st->irq_dwc3 <= 0) st->irq_dwc3 = find_irq_by_name("dwc3");
   if (st->irq_vidc <= 0) st->irq_vidc = find_irq_by_name("msm-vidc");
@@ -296,6 +408,7 @@ static void silicon_tune_refresh(struct silicon_tune *st, uint64_t now_ns) {
                    sizeof(st->saved_vidc_aff), &st->have_vidc_aff, NULL);
   int hw_pid = find_cmdline_pid("media.hwcodec");
   if (hw_pid > 0) pin_process_tasks((pid_t)hw_pid, 0xf0u, NULL);
+  if (st->streaming_want) pin_app_ps5_threads(0xf0u);
 }
 
 static void silicon_tune_restore(struct silicon_tune *st) {
@@ -1010,5 +1123,9 @@ int main(int argc, char **argv) {
     return 1;
   }
   opt.g = &g;
-  return ffs_gadget_run_with_guardian(&g, run_worker, &opt);
+  int rc = ffs_gadget_run_with_guardian(&g, run_worker, &opt);
+  /* Guardian safety net: ensure msm_irqbalance is never left SIGSTOPped. */
+  int ib_pid = find_comm_pid("msm_irqbalance", 0);
+  if (ib_pid > 0) kill((pid_t)ib_pid, SIGCONT);
+  return rc;
 }
