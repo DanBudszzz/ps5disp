@@ -5,9 +5,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -32,17 +34,22 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Self-contained one-click setup pipeline:
  *   1) Ensures the rooted tablet USB daemon (ps5disp_direct_daemon) is running on 127.0.0.1:47950
- *      (extracting the bundled asset, stopping any legacy Path A daemon, unlocking 120 Hz, and
- *      applying taskset/SCHED_FIFO).
- *   2) Ensures the PS5 sender (ps5_direct_disp.elf) is live by probing <ps5Ip>:9021 (with a fast
- *      parallel /24 subnet scan fallback), streaming the bundled ELF directly over Wi-Fi, and
- *      waiting for the USB-C HOST_INFO handshake.
+ *      without kicking out an already-connected JNI viewer socket.
+ *   2) Connects to the PS5 ELF loader (:9021) using DTIM-tolerant timeouts (~1000 ms Wi-Fi
+ *      power-save wakeups): tries the preferred IP first, then scans /proc/net/arp neighbors and
+ *      every host across all active LAN IPv4 /24 subnets in parallel. Reuses the winning Socket
+ *      directly to stream assets/ps5_direct_disp.elf.
  */
 public final class OneClickSetup {
     private static final String TAG = "Ps5DispDirect";
     private static final String DAEMON_HOST = "127.0.0.1";
     private static final int DAEMON_PORT = 47950;
     private static final int PS5_ELF_PORT = 9021;
+    private static final int DIRECT_CONNECT_TIMEOUT_MS = 2500;
+    private static final int SCAN_CONNECT_TIMEOUT_MS = 1800;
+    private static final int SCAN_THREADS = 85;
+    private static final long SCAN_DEADLINE_MS = 10000L;
+    private static final int HOST_READY_WAIT_MS = 6000;
     private static final String ASSET_DAEMON = "ps5disp_direct_daemon";
     private static final String ASSET_ELF = "ps5_direct_disp.elf";
     private static final String REMOTE_DAEMON = "/data/local/tmp/ps5disp_direct_daemon";
@@ -59,21 +66,37 @@ public final class OneClickSetup {
         boolean getAsBoolean();
     }
 
+    private static final class FoundSocket {
+        final String ip;
+        final Socket socket;
+        FoundSocket(String ip, Socket socket) {
+            this.ip = ip;
+            this.socket = socket;
+        }
+    }
+
+    private static final class LocalNet {
+        final List<String> prefixes = new ArrayList<>();
+        final Set<String> ownIps = new LinkedHashSet<>();
+    }
+
     private OneClickSetup() {}
 
     public static void runFullSetup(Context ctx, String preferredPs5Ip,
+                                    BoolSupplier isDaemonConnected,
                                     BoolSupplier isHostReady, Callback cb) {
         final Context appCtx = ctx.getApplicationContext();
         final Handler main = new Handler(Looper.getMainLooper());
-        new Thread(() -> execute(appCtx, preferredPs5Ip, false, isHostReady, main, cb),
+        new Thread(() -> execute(appCtx, preferredPs5Ip, false, isDaemonConnected, isHostReady, main, cb),
                 "ps5disp-oneclick").start();
     }
 
     public static void sendElfOnly(Context ctx, String preferredPs5Ip,
+                                   BoolSupplier isDaemonConnected,
                                    BoolSupplier isHostReady, Callback cb) {
         final Context appCtx = ctx.getApplicationContext();
         final Handler main = new Handler(Looper.getMainLooper());
-        new Thread(() -> execute(appCtx, preferredPs5Ip, true, isHostReady, main, cb),
+        new Thread(() -> execute(appCtx, preferredPs5Ip, true, isDaemonConnected, isHostReady, main, cb),
                 "ps5disp-sendelf").start();
     }
 
@@ -93,10 +116,12 @@ public final class OneClickSetup {
     }
 
     private static void execute(Context ctx, String preferredPs5Ip, boolean elfOnly,
-                                BoolSupplier isHostReady, Handler main, Callback cb) {
+                                BoolSupplier isDaemonConnected, BoolSupplier isHostReady,
+                                Handler main, Callback cb) {
+        FoundSocket target = null;
         try {
             if (!elfOnly) {
-                String daemonErr = ensureDaemonRunning(ctx, main, cb);
+                String daemonErr = ensureDaemonRunning(ctx, isDaemonConnected, main, cb);
                 if (daemonErr != null) {
                     postDone(main, cb, false, daemonErr);
                     return;
@@ -105,59 +130,84 @@ public final class OneClickSetup {
                     postDone(main, cb, true, "USB daemon & PS5 already connected.");
                     return;
                 }
-                // Give JNI bridge a brief moment to reconnect after a fresh daemon launch.
                 if (waitForHostReady(isHostReady, 1200)) {
                     postDone(main, cb, true, "Connected to PS5 over USB-C.");
                     return;
                 }
             } else {
-                if (!probeTcp(DAEMON_HOST, DAEMON_PORT, 250)) {
+                boolean daemonUp = (isDaemonConnected != null && isDaemonConnected.getAsBoolean())
+                        || probeTcp(DAEMON_HOST, DAEMON_PORT, 250);
+                if (!daemonUp) {
                     postProgress(main, cb, "Note: tablet USB daemon is offline; sending ELF anyway...");
                 }
             }
 
+            LocalNet localNet = collectLocalNets();
             String ip = preferredPs5Ip == null ? "" : preferredPs5Ip.trim();
-            if (ip.isEmpty()) ip = "192.168.1.10";
+            boolean skipDirect = ip.isEmpty() || ip.startsWith("127.") || localNet.ownIps.contains(ip);
+            String triedIp = null;
 
-            String targetIp = ip;
-            postProgress(main, cb, "Probing PS5 ELF loader at " + ip + ":" + PS5_ELF_PORT + "...");
-            if (!probeTcp(ip, PS5_ELF_PORT, 700)) {
-                String scanned = scanLanForPs5(main, cb, ip);
-                if (scanned == null) {
-                    postDone(main, cb, false,
-                            "PS5 ELF loader (:9021) not found on LAN. Boot jailbreak ELF loader or check PS5 IP.");
-                    return;
+            if (!skipDirect) {
+                triedIp = ip;
+                postProgress(main, cb, "Connecting to PS5 ELF loader at " + ip + ":" + PS5_ELF_PORT + "...");
+                Socket direct = connectTcp(ip, PS5_ELF_PORT, DIRECT_CONNECT_TIMEOUT_MS);
+                if (direct != null) {
+                    target = new FoundSocket(ip, direct);
                 }
-                targetIp = scanned;
-                postIpFound(main, cb, targetIp);
+            } else {
+                postProgress(main, cb, "Scanning all LAN IPs for PS5 ELF loader (:" + PS5_ELF_PORT + ")...");
             }
 
-            postProgress(main, cb, "Sending " + ASSET_ELF + " to " + targetIp + ":" + PS5_ELF_PORT + "...");
-            long sentBytes = streamAssetToTcp(ctx, ASSET_ELF, targetIp, PS5_ELF_PORT);
-            Log.i(TAG, "[setup] Sent " + sentBytes + " bytes to " + targetIp + ":" + PS5_ELF_PORT);
+            if (target == null) {
+                target = scanLanForPs5(main, cb, localNet, triedIp);
+                if (target == null) {
+                    postDone(main, cb, false,
+                            "PS5 ELF loader (:" + PS5_ELF_PORT + ") not found on LAN. Boot jailbreak ELF loader or check PS5 IP.");
+                    return;
+                }
+                if (!target.ip.equals(ip)) {
+                    postIpFound(main, cb, target.ip);
+                }
+            }
+
+            postProgress(main, cb, "Sending " + ASSET_ELF + " to " + target.ip + ":" + PS5_ELF_PORT + "...");
+            long sentBytes = streamAssetToSocket(ctx, ASSET_ELF, target.socket);
+            closeQuiet(target.socket);
+            String sentIp = target.ip;
+            target = null;
+            Log.i(TAG, "[setup] Sent " + sentBytes + " bytes to " + sentIp + ":" + PS5_ELF_PORT);
 
             if (isHostReady == null) {
                 postDone(main, cb, false,
-                        "ELF sent (" + (sentBytes / 1024) + " KB) to " + targetIp + ":" + PS5_ELF_PORT + ".");
+                        "ELF sent (" + (sentBytes / 1024) + " KB) to " + sentIp + ":" + PS5_ELF_PORT + ".");
                 return;
             }
 
             postProgress(main, cb, "ELF sent — waiting for USB-C handshake...");
-            if (waitForHostReady(isHostReady, 5000)) {
+            if (waitForHostReady(isHostReady, HOST_READY_WAIT_MS)) {
                 postDone(main, cb, true, "Connected to PS5 over USB-C.");
             } else {
                 postDone(main, cb, false,
-                        "ELF sent to " + targetIp + ":" + PS5_ELF_PORT + " — waiting for USB-C cable / handshake.");
+                        "ELF sent to " + sentIp + ":" + PS5_ELF_PORT + " — waiting for USB-C cable / handshake.");
             }
         } catch (Exception e) {
             Log.w(TAG, "[setup] failed", e);
             String msg = e.getMessage();
             postDone(main, cb, false, "Setup failed: " + (msg != null && !msg.isEmpty() ? msg : e.getClass().getSimpleName()));
+        } finally {
+            if (target != null) {
+                closeQuiet(target.socket);
+            }
         }
     }
 
-    private static String ensureDaemonRunning(Context ctx, Handler main, Callback cb) {
+    private static String ensureDaemonRunning(Context ctx, BoolSupplier isDaemonConnected,
+                                              Handler main, Callback cb) {
         postProgress(main, cb, "Checking tablet USB daemon (127.0.0.1:" + DAEMON_PORT + ")...");
+        if (isDaemonConnected != null && isDaemonConnected.getAsBoolean()) {
+            postProgress(main, cb, "Tablet USB daemon already connected.");
+            return null;
+        }
         if (probeTcp(DAEMON_HOST, DAEMON_PORT, 250)) {
             postProgress(main, cb, "Tablet USB daemon online.");
             return null;
@@ -240,7 +290,8 @@ public final class OneClickSetup {
 
         long deadline = System.currentTimeMillis() + 3500;
         while (System.currentTimeMillis() < deadline) {
-            if (probeTcp(DAEMON_HOST, DAEMON_PORT, 250)) {
+            if ((isDaemonConnected != null && isDaemonConnected.getAsBoolean())
+                    || probeTcp(DAEMON_HOST, DAEMON_PORT, 250)) {
                 postProgress(main, cb, "Tablet USB daemon started on 127.0.0.1:" + DAEMON_PORT + ".");
                 return null;
             }
@@ -249,9 +300,8 @@ public final class OneClickSetup {
         return "USB daemon did not open 127.0.0.1:" + DAEMON_PORT + ". Check " + REMOTE_LOG + " on the tablet.";
     }
 
-    private static String scanLanForPs5(Handler main, Callback cb, String skipIp) {
-        List<String> prefixes = new ArrayList<>();
-        Set<String> ownIps = new LinkedHashSet<>();
+    private static LocalNet collectLocalNets() {
+        LocalNet net = new LocalNet();
         try {
             Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
             while (ifaces != null && ifaces.hasMoreElements()) {
@@ -267,54 +317,101 @@ public final class OneClickSetup {
                     if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
                     String ip = addr.getHostAddress();
                     if (ip == null) continue;
-                    ownIps.add(ip);
+                    net.ownIps.add(ip);
                     int dot = ip.lastIndexOf('.');
                     if (dot > 0) {
                         String prefix = ip.substring(0, dot);
-                        if (!prefixes.contains(prefix)) prefixes.add(prefix);
+                        if (!net.prefixes.contains(prefix)) net.prefixes.add(prefix);
                     }
                 }
             }
         } catch (Exception e) {
             Log.w(TAG, "[setup] interface enum failed", e);
         }
+        return net;
+    }
 
-        if (prefixes.isEmpty()) {
+    private static Set<String> readArpNeighbors() {
+        Set<String> neighbors = new LinkedHashSet<>();
+        try (BufferedReader br = new BufferedReader(new FileReader("/proc/net/arp"))) {
+            String line = br.readLine(); // header
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length < 4) continue;
+                String ip = parts[0];
+                String flags = parts[2];
+                if ("0x0".equals(flags)) continue;
+                if (ip.startsWith("127.") || ip.startsWith("169.254.")) continue;
+                neighbors.add(ip);
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "[setup] /proc/net/arp unavailable: " + e.getMessage());
+        }
+        return neighbors;
+    }
+
+    private static FoundSocket scanLanForPs5(Handler main, Callback cb, LocalNet localNet, String skipIp) {
+        if (localNet.prefixes.isEmpty()) {
             Log.w(TAG, "[setup] no active LAN IPv4 interface to scan");
             return null;
         }
 
-        for (String prefix : prefixes) {
-            postProgress(main, cb, "PS5 not at " + skipIp + " — scanning " + prefix + ".0/24:" + PS5_ELF_PORT + "...");
-            List<String> candidates = new ArrayList<>(254);
+        Set<String> seen = new LinkedHashSet<>();
+        List<String> candidates = new ArrayList<>();
+
+        // Wave 1 priority: recently seen ARP neighbors on our LAN.
+        for (String arpIp : readArpNeighbors()) {
+            if (localNet.ownIps.contains(arpIp) || arpIp.equals(skipIp)) continue;
+            if (seen.add(arpIp)) candidates.add(arpIp);
+        }
+
+        // Remaining hosts across every active /24 subnet.
+        StringBuilder prefixList = new StringBuilder();
+        for (String prefix : localNet.prefixes) {
+            if (prefixList.length() > 0) prefixList.append(", ");
+            prefixList.append(prefix).append(".0/24");
             for (int i = 1; i <= 254; ++i) {
                 String candidate = prefix + "." + i;
-                if (ownIps.contains(candidate) || candidate.equals(skipIp)) continue;
-                candidates.add(candidate);
+                if (localNet.ownIps.contains(candidate) || candidate.equals(skipIp)) continue;
+                if (seen.add(candidate)) candidates.add(candidate);
             }
-            String found = parallelProbe(candidates, PS5_ELF_PORT, 450, 32);
-            if (found != null) return found;
         }
-        return null;
+
+        if (skipIp != null) {
+            postProgress(main, cb, "PS5 not at " + skipIp + " — scanning " + prefixList + ":" + PS5_ELF_PORT + "...");
+        } else {
+            postProgress(main, cb, "Scanning " + prefixList + ":" + PS5_ELF_PORT + " for PS5...");
+        }
+
+        return parallelConnect(candidates, PS5_ELF_PORT, SCAN_CONNECT_TIMEOUT_MS, SCAN_THREADS);
     }
 
-    private static String parallelProbe(List<String> ips, int port, int timeoutMs, int threads) {
-        ExecutorService pool = Executors.newFixedThreadPool(threads);
-        AtomicReference<String> found = new AtomicReference<>(null);
+    private static FoundSocket parallelConnect(List<String> ips, int port, int timeoutMs, int threads) {
+        if (ips.isEmpty()) return null;
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(threads, ips.size()));
+        AtomicReference<FoundSocket> found = new AtomicReference<>(null);
         CountDownLatch latch = new CountDownLatch(ips.size());
         for (String ip : ips) {
             pool.execute(() -> {
+                Socket s = null;
                 try {
-                    if (found.get() == null && probeTcp(ip, port, timeoutMs)) {
-                        found.compareAndSet(null, ip);
+                    if (found.get() == null) {
+                        s = connectTcp(ip, port, timeoutMs);
+                        if (s != null) {
+                            FoundSocket winner = new FoundSocket(ip, s);
+                            if (found.compareAndSet(null, winner)) {
+                                s = null; // ownership transferred to `found`
+                            }
+                        }
                     }
                 } finally {
+                    closeQuiet(s);
                     latch.countDown();
                 }
             });
         }
         try {
-            long waitDeadline = System.currentTimeMillis() + 6000;
+            long waitDeadline = System.currentTimeMillis() + SCAN_DEADLINE_MS;
             while (found.get() == null && System.currentTimeMillis() < waitDeadline) {
                 if (latch.await(120, TimeUnit.MILLISECONDS)) break;
             }
@@ -337,11 +434,30 @@ public final class OneClickSetup {
     }
 
     private static boolean probeTcp(String host, int port, int timeoutMs) {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress(host, port), timeoutMs);
+        Socket s = connectTcp(host, port, timeoutMs);
+        if (s != null) {
+            closeQuiet(s);
             return true;
+        }
+        return false;
+    }
+
+    private static Socket connectTcp(String host, int port, int timeoutMs) {
+        Socket s = new Socket();
+        try {
+            s.connect(new InetSocketAddress(host, port), timeoutMs);
+            return s;
         } catch (IOException e) {
-            return false;
+            closeQuiet(s);
+            return null;
+        }
+    }
+
+    private static void closeQuiet(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {}
         }
     }
 
@@ -359,7 +475,6 @@ public final class OneClickSetup {
             fos.flush();
         }
         if (dest.exists() && !dest.delete()) {
-            // Best-effort overwrite fallback
             Log.w(TAG, "[setup] could not delete existing " + dest);
         }
         if (!tmp.renameTo(dest)) {
@@ -377,28 +492,25 @@ public final class OneClickSetup {
         dest.setReadable(true, false);
     }
 
-    private static long streamAssetToTcp(Context ctx, String assetName, String host, int port)
+    private static long streamAssetToSocket(Context ctx, String assetName, Socket sock)
             throws IOException {
         long total = 0;
-        try (Socket sock = new Socket()) {
-            sock.setTcpNoDelay(true);
-            sock.setSoTimeout(5000);
-            sock.connect(new InetSocketAddress(host, port), 2000);
-            try (InputStream is = ctx.getAssets().open(assetName)) {
-                OutputStream os = sock.getOutputStream();
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = is.read(buf)) >= 0) {
-                    os.write(buf, 0, n);
-                    total += n;
-                }
-                os.flush();
-                try {
-                    sock.shutdownOutput();
-                } catch (IOException ignored) {}
+        sock.setTcpNoDelay(true);
+        sock.setSoTimeout(10000);
+        try (InputStream is = ctx.getAssets().open(assetName)) {
+            OutputStream os = sock.getOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = is.read(buf)) >= 0) {
+                os.write(buf, 0, n);
+                total += n;
             }
-            sleepQuiet(400);
+            os.flush();
+            try {
+                sock.shutdownOutput();
+            } catch (IOException ignored) {}
         }
+        sleepQuiet(400);
         return total;
     }
 

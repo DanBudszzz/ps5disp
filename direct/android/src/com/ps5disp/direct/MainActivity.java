@@ -1288,7 +1288,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mSetupStatusMsg = "Starting one-click setup...";
         refreshStartButtonState();
 
-        OneClickSetup.runFullSetup(this, mPs5Ip, () -> mDaemonConnected && mHostInfoReady,
+        OneClickSetup.runFullSetup(this, mPs5Ip, () -> mDaemonConnected,
+                () -> mDaemonConnected && mHostInfoReady,
                 new OneClickSetup.Callback() {
                     @Override
                     public void onProgress(String message) {
@@ -1330,7 +1331,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mSetupStatusMsg = "Sending ELF to PS5...";
         refreshStartButtonState();
 
-        OneClickSetup.sendElfOnly(this, mPs5Ip, () -> mDaemonConnected && mHostInfoReady,
+        OneClickSetup.sendElfOnly(this, mPs5Ip, () -> mDaemonConnected,
+                () -> mDaemonConnected && mHostInfoReady,
                 new OneClickSetup.Callback() {
                     @Override
                     public void onProgress(String message) {
