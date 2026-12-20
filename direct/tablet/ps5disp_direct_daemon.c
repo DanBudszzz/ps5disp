@@ -506,6 +506,7 @@ struct direct_daemon {
   int pad_only_mode;
   int streaming_active;
   int usb_enabled;
+  uint64_t test_rumble_end_ns;
   uint64_t rx_bytes;
   uint64_t rx_frames;
   uint64_t rx_audio;
@@ -765,24 +766,31 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
     } else if (h.op == DIRECT_OP_DAEMON_CFG) {
       struct ps5disp_direct_daemon_cfg dc;
       if (ps5disp_direct_decode_daemon_cfg(pl, h.payload_len, &dc) == 0) {
+        int want_test_pulse = (dc.flags & DIRECT_DCFG_FLAG_TEST_RUMBLE) ? 1 : 0;
+        dc.flags &= (uint8_t)~DIRECT_DCFG_FLAG_TEST_RUMBLE;
         uint8_t prev_fwd = d->cfg.hidraw_forward;
         uint8_t prev_rumble = d->cfg.rumble_en;
         int prev_pct = daemon_effective_rumble_pct(&d->cfg);
         uint8_t prev_trig = d->cfg.triggers_en;
         d->cfg = dc;
         int new_pct = daemon_effective_rumble_pct(&d->cfg);
-        if ((prev_fwd && !dc.hidraw_forward) ||
-            (prev_rumble && !dc.rumble_en) ||
-            (prev_pct > 0 && new_pct == 0)) {
+        if (want_test_pulse && d->ds.hid_fd >= 0 && new_pct > 0) {
+          ds_hidraw_set_rumble(&d->ds, 200, 140, new_pct);
+          d->test_rumble_end_ns = mono_ns() + 240000000ull;
+        } else if ((prev_fwd && !dc.hidraw_forward) ||
+                   (prev_rumble && !dc.rumble_en) ||
+                   (prev_pct > 0 && new_pct == 0)) {
+          d->test_rumble_end_ns = 0;
           ds_hidraw_stop_rumble(&d->ds);
         }
         if ((prev_fwd && !dc.hidraw_forward) || (prev_trig && !dc.triggers_en)) {
           ds_hidraw_clear_triggers(&d->ds);
         }
         ds_hidraw_set_grab(&d->ds, dc.hidraw_forward && dc.grab_evdev);
-        LOG("daemon cfg: fwd=%u grab=%u rumble=%u(%d%%) light=%u trig=%u gyro=%u",
+        LOG("daemon cfg: fwd=%u grab=%u rumble=%u(%d%%) light=%u trig=%u gyro=%u%s",
             dc.hidraw_forward, dc.grab_evdev, dc.rumble_en, new_pct,
-            dc.lightbar_en, dc.triggers_en, dc.gyro_en);
+            dc.lightbar_en, dc.triggers_en, dc.gyro_en,
+            want_test_pulse ? " [TEST_RUMBLE]" : "");
         send_daemon_status(d);
       }
     }
@@ -981,8 +989,13 @@ static int run_worker(void *ctx, int notify_fd) {
     }
 
     uint64_t now = mono_ns();
-    if (d.ds.hid_fd >= 0 && d.ds.rumble_active &&
-        (now - d.ds.last_rumble_ns >= 1500000000ull)) {
+    if (d.test_rumble_end_ns != 0 && now >= d.test_rumble_end_ns) {
+      d.test_rumble_end_ns = 0;
+      ds_hidraw_stop_rumble(&d.ds);
+      LOG("test rumble pulse stopped");
+    }
+    if (d.ds.hid_fd >= 0 && d.ds.rumble_active && d.test_rumble_end_ns == 0 &&
+        (now - d.ds.last_rumble_ns >= 1000000000ull)) {
       ds_hidraw_stop_rumble(&d.ds);
       LOG("rumble watchdog: auto-stopped stale rumble");
     }

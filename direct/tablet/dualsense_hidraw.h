@@ -13,6 +13,8 @@ struct ds_hidraw {
   int hid_fd;
   int ff_fd;
   int ff_id;
+  int ff_grabbed;
+  char ff_path[64];
   int ev_fds[4];
   int n_ev;
   int grabbed;
@@ -32,6 +34,7 @@ struct ds_hidraw {
   int triggers_active;
   uint64_t last_trig_ns;
   uint64_t last_rumble_ns;
+  uint64_t last_rumble_tx_ns;
   uint64_t last_ff_ns;
   char led_path[192];
   char name[96];
@@ -54,13 +57,15 @@ int ds_hidraw_read_report(struct ds_hidraw *ds,
                           struct ps5disp_direct_pad_motion *mot_out,
                           int *has_motion,
                           uint64_t now_ns);
-/* Sends scaled rumble (kernel EV_FF) + lightbar (kernel leds) + opt-in adaptive triggers (BT 0x31 / USB 0x02 valid_flag0=0x0c only). */
+/* Sends scaled rumble (IMU-proven BT 0x31 hdr2 v2 / USB 0x02) + lightbar (kernel leds) + opt-in adaptive triggers (valid_flag0=0x0c only). */
 int ds_hidraw_send_output(struct ds_hidraw *ds,
                           const struct ps5disp_direct_pad_output *po,
                           int rumble_en,
                           int rumble_pct,
                           int lightbar_en,
                           int triggers_en);
+/* Direct scaled rumble pulse (used by Launcher Test Rumble button). */
+int ds_hidraw_set_rumble(struct ds_hidraw *ds, uint8_t heavy, uint8_t light, int rumble_pct);
 /* Immediately zeroes both rumble motors. */
 int ds_hidraw_stop_rumble(struct ds_hidraw *ds);
 /* Cleanly resets L2/R2 adaptive triggers to off (0x05) without touching rumble or LEDs. */

@@ -588,7 +588,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         actRow.setGravity(Gravity.CENTER_VERTICAL);
 
         mTestRumbleBtn = makeSecondaryButton("Test Rumble");
-        mTestRumbleBtn.setOnClickListener(v -> mPad.testRumblePulse());
+        mTestRumbleBtn.setOnClickListener(v -> {
+            if (mHidrawAvailable && mDaemonConnected) {
+                boolean active = (mInStream && !mQuickPanelOpen) || mPadOnlyActive;
+                boolean fwd = active && mHidrawAvailable;
+                DirectBridge.nativeTriggerTestRumble(fwd, mRumbleEnable, mLightbarEnable,
+                        mTriggersEnable, mGyroEnable, fwd, mRumbleStrength);
+            } else {
+                mPad.testRumblePulse();
+            }
+        });
         LinearLayout.LayoutParams rmbLp = new LinearLayout.LayoutParams(
                 0, Theme.dp(this, 48), 1f);
         rmbLp.rightMargin = Theme.dp(this, 8);
@@ -1142,8 +1151,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
         mSurfaceView = new SurfaceView(this);
         mSurfaceView.getHolder().addCallback(this);
-        mStreamLayer.addView(mSurfaceView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        mStreamLayer.addView(mSurfaceView, computeSurface16x9LayoutParams());
+        mStreamLayer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+                layoutSurfaceView16x9();
+            }
+        });
 
         // Subtle touch interceptor: 3-finger tap opens Quick Panel; single tap toggles HUD
         mStreamLayer.setOnTouchListener((v, ev) -> {
@@ -1533,6 +1546,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         refreshStartButtonState();
     }
 
+    private FrameLayout.LayoutParams computeSurface16x9LayoutParams() {
+        int lw = mStreamLayer != null ? mStreamLayer.getWidth() : 0;
+        int lh = mStreamLayer != null ? mStreamLayer.getHeight() : 0;
+        if (lw <= 0 || lh <= 0) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            lw = Math.max(dm.widthPixels, dm.heightPixels);
+            lh = Math.min(dm.widthPixels, dm.heightPixels);
+        }
+        int tw = lw;
+        int th = lh;
+        if (lw > 0 && lh > 0) {
+            double sa = (double) lw / (double) lh;
+            double va = 16.0 / 9.0;
+            if (sa > va) {
+                th = lh;
+                tw = (int) Math.round(lh * va);
+                if (tw > lw) tw = lw;
+            } else {
+                tw = lw;
+                th = (int) Math.round(lw / va);
+                if (th > lh) th = lh;
+            }
+            tw &= ~1;
+            th &= ~1;
+        }
+        return new FrameLayout.LayoutParams(tw, th, Gravity.CENTER);
+    }
+
+    private void layoutSurfaceView16x9() {
+        if (mSurfaceView == null || mStreamLayer == null) return;
+        mSurfaceView.setLayoutParams(computeSurface16x9LayoutParams());
+    }
+
     private void recreateSurfaceView() {
         if (mStreamLayer == null) return;
         if (mSurfaceView != null) {
@@ -1542,8 +1588,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mSurfaceReady = false;
         mSurfaceView = new SurfaceView(this);
         mSurfaceView.getHolder().addCallback(this);
-        mStreamLayer.addView(mSurfaceView, 0, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        mStreamLayer.addView(mSurfaceView, 0, computeSurface16x9LayoutParams());
     }
 
     private void commitPs5IpFromField() {
@@ -1818,14 +1863,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 boolean isHdr = obj.optBoolean("hdr", false);
                 boolean isFb = obj.optBoolean("front_buffer", false);
                 double blitMs = obj.optDouble("blit_avg_ms", 0.0);
-                double fbWaitMs = obj.optDouble("fb_wait_avg_ms", 0.0);
                 String cName = (isHdr && "HEVC".equals(codec)) ? "HEVC10" : codec;
                 String tag = cimpl.contains("low_latency") ? (cName + " LL") : cName;
-                if (isFb) tag += " FB";
+                if (isFb) tag += " HWC";
                 String line = isFb
                         ? String.format(
-                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | blit %.2f+%.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
-                                tag, w, h, fps, mbps, decAvg, decP95, blitMs, fbWaitMs, rtt, padStr, shownTx, drops)
+                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | hwc %.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
+                                tag, w, h, fps, mbps, decAvg, decP95, blitMs, rtt, padStr, shownTx, drops)
                         : String.format(
                                 "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
                                 tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, shownTx, drops);
@@ -1859,7 +1903,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         if (mPad == null || mPadViz == null || mStage3Dot == null) return;
         boolean hasPad = mPad.isConnected();
         mPadViz.setConnected(hasPad);
-        Theme.setEnabledAlpha(mTestRumbleBtn, hasPad && mPad.hasVibrator());
+        Theme.setEnabledAlpha(mTestRumbleBtn, (hasPad && mPad.hasVibrator()) || mHidrawAvailable);
 
         if (hasPad) {
             int batt = mHidBatt >= 0 ? mHidBatt : mPad.getBatteryPct();

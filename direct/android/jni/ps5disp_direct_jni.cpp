@@ -839,7 +839,7 @@ static bool configure_decoder(DirectState *st, bool is_hevc, bool is_hdr, uint32
                               const std::vector<uint8_t> &csd) {
   std::lock_guard<std::mutex> lk(st->codec_mu);
   if (!st->window || w == 0 || h == 0) return false;
-  bool want_fb = st->front_buffer_want.load(std::memory_order_relaxed) && !is_hdr;
+  bool want_fb = st->front_buffer_want.load(std::memory_order_relaxed);
   if (st->codec && st->cfg_hevc == is_hevc && st->cfg_hdr == is_hdr &&
       st->cfg_w == w && st->cfg_h == h && st->cfg_csd == csd &&
       st->front_buffer_active.load(std::memory_order_relaxed) == want_fb) {
@@ -851,7 +851,7 @@ static bool configure_decoder(DirectState *st, bool is_hevc, bool is_hdr, uint32
   bool fb_on = false;
   if (want_fb) {
     auto fbr = std::make_unique<FrontBufferRenderer>();
-    if (fbr->init(st->window, static_cast<int>(w), static_cast<int>(h), &st->vsync_clock)) {
+    if (fbr->init(st->window, static_cast<int>(w), static_cast<int>(h), &st->vsync_clock, is_hdr)) {
       target_win = fbr->getInputWindow();
       st->fb_renderer = std::move(fbr);
       fb_on = true;
@@ -1481,6 +1481,30 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetDaemonCfg(
   LOGI("DaemonCfg fwd=%d rumble=%d(%u%%) light=%d trig=%d gyro=%d grab=%d",
        dc.hidraw_forward, dc.rumble_en, dc.rumble_pct, dc.lightbar_en,
        dc.triggers_en, dc.gyro_en, dc.grab_evdev);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeTriggerTestRumble(
+    JNIEnv * /*env*/, jclass /*cls*/, jboolean hidrawForward, jboolean rumble,
+    jboolean lightbar, jboolean triggers, jboolean gyro, jboolean grabEvdev,
+    jint rumblePct) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g_st) return;
+  struct ps5disp_direct_daemon_cfg dc;
+  dc.hidraw_forward = hidrawForward ? 1 : 0;
+  dc.rumble_en = rumble ? 1 : 0;
+  dc.lightbar_en = lightbar ? 1 : 0;
+  dc.triggers_en = triggers ? 1 : 0;
+  dc.gyro_en = gyro ? 1 : 0;
+  dc.grab_evdev = grabEvdev ? 1 : 0;
+  dc.rumble_pct = static_cast<uint8_t>(std::clamp(static_cast<int>(rumblePct), 0, 100));
+  dc.flags = DIRECT_DCFG_FLAG_RUMBLE_PCT | DIRECT_DCFG_FLAG_TEST_RUMBLE;
+  uint8_t buf[PS5DISP_DIRECT_DAEMON_CFG_SIZE];
+  ps5disp_direct_encode_daemon_cfg(buf, &dc);
+  send_record_locked(g_st, DIRECT_OP_DAEMON_CFG, 0,
+                     g_st->seq_ctrl.fetch_add(1, std::memory_order_relaxed) + 1,
+                     0, mono_us(), buf, sizeof(buf));
+  LOGI("TriggerTestRumble pct=%u%%", dc.rumble_pct);
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -102,7 +102,8 @@ struct ps5disp_direct_pad_output {
 };
 
 /* DIRECT_OP_DAEMON_CFG flags */
-#define DIRECT_DCFG_FLAG_RUMBLE_PCT 0x01u
+#define DIRECT_DCFG_FLAG_RUMBLE_PCT  0x01u
+#define DIRECT_DCFG_FLAG_TEST_RUMBLE 0x02u
 
 struct ps5disp_direct_daemon_cfg {
   uint8_t hidraw_forward;
