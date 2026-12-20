@@ -60,7 +60,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mLightbarEnable = true;
     private boolean mGyroEnable = false;
     private boolean mHudOnStart = true;
-    private boolean mSmoothPacing = true;
+    private boolean mSmoothPacing = false;
     private boolean mAutoConnect = false;
     private int mSelectedUserId = 0;  // 0 = Auto
     private String mPs5Ip = "192.168.1.10";
@@ -77,6 +77,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mHidrawAvailable = false;
     private boolean mHidrawGrabbed = false;
     private boolean mPadOnlyActive = false;
+    private boolean mUsbEnabled = false;
     private long mHidTxReports = 0;
     private int mHidBatt = -1;
     private boolean mAutoConnectCanceled = false;
@@ -200,7 +201,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mLightbarEnable = mPrefs.getBoolean("lightbar_enable", true);
         mGyroEnable = mPrefs.getBoolean("gyro_enable", false);
         mHudOnStart = mPrefs.getBoolean("hud_on_start", true);
-        mSmoothPacing = mPrefs.getBoolean("smooth_pacing", true);
+        mSmoothPacing = mPrefs.getBoolean("smooth_pacing", false);
         mAutoConnect = mPrefs.getBoolean("auto_connect", false);
         mSelectedUserId = mPrefs.getInt("user_id", 0);
         mPs5Ip = mPrefs.getString("ps5_ip", "192.168.1.10");
@@ -1445,6 +1446,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 mHidTxReports = ds.optLong("hid_tx", 0);
                 mHidBatt = ds.optInt("batt", -1);
                 mPadOnlyActive = (ds.optInt("pad_only", 0) == 1);
+                mUsbEnabled = (ds.optInt("usb_en", 0) == 1);
                 if (!hadHid && mHidrawAvailable && mInStream && !mQuickPanelOpen) {
                     applyInputForwarding(true);
                 }
@@ -1456,15 +1458,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 mHidrawAvailable = false;
                 mHidrawGrabbed = false;
                 mPadOnlyActive = false;
+                mUsbEnabled = false;
                 mHidBatt = -1;
             }
 
             // Stage 2: USB-C Link
-            if (conn) {
+            if (conn && (mUsbEnabled || hi != null)) {
                 setStage(mStage2Dot, mStage2Status, mStage2Meta,
                         Theme.SIGNAL_EMERALD, "Connected (127.0.0.1:47950)",
                         rtt > 0.0 ? String.format("RTT %.2f ms · FunctionFS AIO", rtt)
                                 : "Probing USB RTT...");
+            } else if (conn) {
+                setStage(mStage2Dot, mStage2Status, mStage2Meta,
+                        Theme.NIGHT_AMBER, "Daemon online — USB unplugged",
+                        "Plug USB-C into PS5 front port");
             } else {
                 setStage(mStage2Dot, mStage2Status, mStage2Meta,
                         Theme.FAULT_CORAL, "Daemon offline", "127.0.0.1:47950 unreachable");

@@ -1,16 +1,21 @@
 #include "ps5disp_direct_proto.h"
 
 #include <aaudio/AAudio.h>
+#include <android/choreographer.h>
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <jni.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -48,11 +53,23 @@ static uint64_t mono_us() {
   return mono_ns() / 1000ull;
 }
 
+static void pin_thread_big_cores(const char *name, int nice_val) {
+  if (name) pthread_setname_np(pthread_self(), name);
+  setpriority(PRIO_PROCESS, 0, nice_val);
+  long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+  if (ncpus >= 8) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c = 4; c < 8; ++c) CPU_SET(c, &set);
+    sched_setaffinity(0, sizeof(set), &set);
+  }
+}
+
 /* Lock-free SPSC ring buffer for 48 kHz stereo INT16 PCM (4 bytes/frame). */
 struct PcmRing {
   static constexpr uint32_t kCapFrames = 8192;
   static constexpr uint32_t kCapMask = kCapFrames - 1;
-  static constexpr uint32_t kMaxBufferedFrames = 3072; /* 64 ms cap (~3 Avcap2 21.3 ms packets) */
+  static constexpr uint32_t kMaxBufferedFrames = 2560; /* 53 ms cap (~2.5 Avcap2 21.3 ms packets) */
 
   int16_t buf[kCapFrames * 2];
   std::atomic<uint32_t> write_idx{0};
@@ -117,7 +134,7 @@ struct DirectState {
   std::atomic<bool> running{false};
   std::atomic<bool> connected{false};
   std::atomic<bool> streaming{false};
-  std::atomic<bool> smooth_pacing{true};
+  std::atomic<bool> smooth_pacing{false};
   std::atomic<int> sock_fd{-1};
   std::mutex tx_mu;
 
@@ -125,11 +142,33 @@ struct DirectState {
   int port = static_cast<int>(PS5DISP_DIRECT_TCP_PORT);
   std::thread net_thread;
 
-  /* Decoupled video AU queue feeding decoder input thread */
+  /* Decoupled zero-alloc video AU pool feeding decoder input thread */
   std::mutex au_mu;
   std::condition_variable au_cv;
   std::deque<QueuedAu> au_queue;
+  std::deque<QueuedAu> free_aus;
   static constexpr size_t kMaxAuQueue = 4;
+  static constexpr size_t kAuPoolSize = 6;
+  static constexpr size_t kAuReserveBytes = 256u * 1024u;
+
+  /* AChoreographer HW-VSYNC tracking (API 33+ dynamic lookup) */
+  using PostVsyncFn = void (*)(AChoreographer *, AChoreographer_vsyncCallback, void *);
+  using GetTlLenFn = size_t (*)(const AChoreographerFrameCallbackData *);
+  using GetTlTimeFn = int64_t (*)(const AChoreographerFrameCallbackData *, size_t);
+  void *libandroid = nullptr;
+  PostVsyncFn fn_post_vsync = nullptr;
+  GetTlLenFn fn_tl_len = nullptr;
+  GetTlTimeFn fn_tl_present = nullptr;
+  GetTlTimeFn fn_tl_deadline = nullptr;
+  std::thread vsync_thread;
+  std::atomic<ALooper *> vsync_looper{nullptr};
+  AChoreographer *choreo = nullptr;
+  std::atomic<bool> vsync_posted{false};
+  std::atomic<bool> vsync_valid{false};
+  std::atomic<bool> vsync_logged{false};
+  std::atomic<int64_t> vsync_period_ns{8333333LL};
+  std::atomic<int64_t> vsync_present_ns{0};
+  std::atomic<int64_t> vsync_lead_ns{4000000LL};
 
   /* Surface + Decoder lifecycle protected by codec_mu */
   std::mutex codec_mu;
@@ -175,6 +214,7 @@ struct DirectState {
   std::string daemon_status_json = "null";
   std::vector<uint32_t> dec_samples_us;
   std::vector<uint32_t> pace_dev_us;
+  std::vector<uint32_t> hold_samples_us;
 
   void record_dec_us(uint32_t us) {
     if (us > 500000u) return;
@@ -190,12 +230,21 @@ struct DirectState {
     pace_dev_us.push_back(dev_us);
   }
 
-  void compute_stats(double *avg_ms, double *p95_ms, double *pace_p95_ms) {
-    std::vector<uint32_t> ds, ps;
+  void record_hold_us(uint32_t us) {
+    if (us > 100000u) return;
+    std::lock_guard<std::mutex> lk(stat_mu);
+    if (hold_samples_us.size() >= 256) hold_samples_us.erase(hold_samples_us.begin());
+    hold_samples_us.push_back(us);
+  }
+
+  void compute_stats(double *avg_ms, double *p95_ms, double *pace_p95_ms,
+                     double *hold_avg_ms) {
+    std::vector<uint32_t> ds, ps, hs;
     {
       std::lock_guard<std::mutex> lk(stat_mu);
       ds.swap(dec_samples_us);
       ps.swap(pace_dev_us);
+      hs.swap(hold_samples_us);
     }
     if (ds.empty()) {
       *avg_ms = 0.0;
@@ -214,6 +263,13 @@ struct DirectState {
       std::sort(ps.begin(), ps.end());
       size_t idx95 = std::min(ps.size() - 1, (ps.size() * 95) / 100);
       *pace_p95_ms = static_cast<double>(ps[idx95]) * 1e-3;
+    }
+    if (hs.empty()) {
+      *hold_avg_ms = 0.0;
+    } else {
+      double sum = 0.0;
+      for (uint32_t v : hs) sum += static_cast<double>(v);
+      *hold_avg_ms = (sum / static_cast<double>(hs.size())) * 1e-3;
     }
   }
 };
@@ -346,31 +402,167 @@ static void split_avc_csd(const uint8_t *csd, size_t len,
   }
 }
 
-static void clear_au_queue(DirectState *st) {
+static void init_au_pool(DirectState *st) {
   std::lock_guard<std::mutex> qlk(st->au_mu);
-  st->au_queue.clear();
+  st->free_aus.clear();
+  for (size_t i = 0; i < DirectState::kAuPoolSize; ++i) {
+    QueuedAu q;
+    q.data.reserve(DirectState::kAuReserveBytes);
+    st->free_aus.push_back(std::move(q));
+  }
 }
 
-static void enqueue_au(DirectState *st, const uint8_t *au, size_t len,
-                       bool is_key, uint64_t rx_us) {
-  if (len == 0 || !st->streaming.load(std::memory_order_acquire)) return;
+static QueuedAu acquire_au(DirectState *st, bool is_key) {
   QueuedAu q;
-  q.data.assign(au, au + len);
+  {
+    std::lock_guard<std::mutex> qlk(st->au_mu);
+    if (!st->free_aus.empty()) {
+      q = std::move(st->free_aus.front());
+      st->free_aus.pop_front();
+    }
+  }
+  q.data.clear();
+  if (q.data.capacity() < DirectState::kAuReserveBytes) {
+    q.data.reserve(DirectState::kAuReserveBytes);
+  }
   q.is_key = is_key;
-  q.rx_us = rx_us;
+  q.rx_us = 0;
+  return q;
+}
+
+static void release_au(DirectState *st, QueuedAu &&au) {
+  if (au.data.capacity() > 2u * 1024u * 1024u) {
+    au.data = std::vector<uint8_t>();
+    au.data.reserve(DirectState::kAuReserveBytes);
+  } else {
+    au.data.clear();
+  }
+  std::lock_guard<std::mutex> qlk(st->au_mu);
+  if (st->free_aus.size() < DirectState::kAuPoolSize) {
+    st->free_aus.push_back(std::move(au));
+  }
+}
+
+static void clear_au_queue(DirectState *st) {
+  std::lock_guard<std::mutex> qlk(st->au_mu);
+  while (!st->au_queue.empty()) {
+    QueuedAu q = std::move(st->au_queue.front());
+    st->au_queue.pop_front();
+    q.data.clear();
+    if (st->free_aus.size() < DirectState::kAuPoolSize) {
+      st->free_aus.push_back(std::move(q));
+    }
+  }
+}
+
+static void enqueue_au(DirectState *st, QueuedAu &&au) {
+  if (au.data.empty() || !st->streaming.load(std::memory_order_acquire)) {
+    release_au(st, std::move(au));
+    return;
+  }
+  QueuedAu evicted;
+  bool have_evicted = false;
   {
     std::lock_guard<std::mutex> qlk(st->au_mu);
     if (st->au_queue.size() >= DirectState::kMaxAuQueue) {
       /* Drop oldest non-keyframe if queue backs up */
       auto it = st->au_queue.begin();
       while (it != st->au_queue.end() && it->is_key) ++it;
-      if (it != st->au_queue.end()) st->au_queue.erase(it);
-      else st->au_queue.pop_front();
+      if (it != st->au_queue.end()) {
+        evicted = std::move(*it);
+        st->au_queue.erase(it);
+      } else {
+        evicted = std::move(st->au_queue.front());
+        st->au_queue.pop_front();
+      }
+      have_evicted = true;
       st->drops.fetch_add(1, std::memory_order_relaxed);
     }
-    st->au_queue.push_back(std::move(q));
+    st->au_queue.push_back(std::move(au));
   }
+  if (have_evicted) release_au(st, std::move(evicted));
   st->au_cv.notify_one();
+}
+
+static void on_refresh_rate(int64_t vsync_period_ns, void *user_data) {
+  auto *st = static_cast<DirectState *>(user_data);
+  if (!st || vsync_period_ns <= 1000000LL || vsync_period_ns > 100000000LL) return;
+  st->vsync_period_ns.store(vsync_period_ns, std::memory_order_relaxed);
+}
+
+static void on_vsync_frame(const AChoreographerFrameCallbackData *data,
+                           void *user_data) {
+  auto *st = static_cast<DirectState *>(user_data);
+  if (!st) return;
+  st->vsync_posted.store(false, std::memory_order_relaxed);
+  if (data && st->fn_tl_len && st->fn_tl_present && st->fn_tl_deadline) {
+    size_t len = st->fn_tl_len(data);
+    if (len > 0) {
+      int64_t present = st->fn_tl_present(data, 0);
+      int64_t deadline = st->fn_tl_deadline(data, 0);
+      int64_t lead = present - deadline;
+      if (lead < 1500000LL) lead = 1500000LL;
+      if (lead > 7500000LL) lead = 7500000LL;
+      st->vsync_present_ns.store(present, std::memory_order_relaxed);
+      st->vsync_lead_ns.store(lead, std::memory_order_relaxed);
+      st->vsync_valid.store(true, std::memory_order_release);
+      if (!st->vsync_logged.exchange(true, std::memory_order_relaxed)) {
+        LOGI("HW-VSYNC locked: period=%.2f ms lead=%.2f ms timelines=%zu",
+             static_cast<double>(st->vsync_period_ns.load(std::memory_order_relaxed)) * 1e-6,
+             static_cast<double>(lead) * 1e-6, len);
+      }
+    }
+  }
+  if (st->running.load(std::memory_order_acquire) &&
+      st->streaming.load(std::memory_order_acquire) &&
+      st->choreo && st->fn_post_vsync) {
+    st->vsync_posted.store(true, std::memory_order_relaxed);
+    st->fn_post_vsync(st->choreo, on_vsync_frame, st);
+  }
+}
+
+static void vsync_loop(DirectState *st) {
+  pin_thread_big_cores("ps5-vsync", -16);
+  st->libandroid = dlopen("libandroid.so", RTLD_NOW);
+  void *sym_post = st->libandroid ? dlsym(st->libandroid, "AChoreographer_postVsyncCallback") : nullptr;
+  void *sym_len = st->libandroid ? dlsym(st->libandroid, "AChoreographerFrameCallbackData_getFrameTimelinesLength") : nullptr;
+  void *sym_pres = st->libandroid ? dlsym(st->libandroid, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos") : nullptr;
+  void *sym_dl = st->libandroid ? dlsym(st->libandroid, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos") : nullptr;
+  if (!sym_post || !sym_len || !sym_pres || !sym_dl) {
+    LOGW("AChoreographerFrameCallbackData API unavailable; using timer pacer fallback");
+    if (st->libandroid) {
+      dlclose(st->libandroid);
+      st->libandroid = nullptr;
+    }
+    return;
+  }
+  st->fn_post_vsync = reinterpret_cast<DirectState::PostVsyncFn>(sym_post);
+  st->fn_tl_len = reinterpret_cast<DirectState::GetTlLenFn>(sym_len);
+  st->fn_tl_present = reinterpret_cast<DirectState::GetTlTimeFn>(sym_pres);
+  st->fn_tl_deadline = reinterpret_cast<DirectState::GetTlTimeFn>(sym_dl);
+
+  ALooper *looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+  st->vsync_looper.store(looper, std::memory_order_release);
+  AChoreographer *ch = AChoreographer_getInstance();
+  st->choreo = ch;
+  AChoreographer_registerRefreshRateCallback(ch, on_refresh_rate, st);
+
+  while (st->running.load(std::memory_order_acquire)) {
+    bool stream_on = st->streaming.load(std::memory_order_acquire);
+    if (stream_on && !st->vsync_posted.load(std::memory_order_relaxed)) {
+      st->vsync_posted.store(true, std::memory_order_relaxed);
+      st->fn_post_vsync(ch, on_vsync_frame, st);
+    }
+    ALooper_pollOnce(stream_on ? 20 : 50, nullptr, nullptr, nullptr);
+  }
+
+  AChoreographer_unregisterRefreshRateCallback(ch, on_refresh_rate, st);
+  st->choreo = nullptr;
+  st->vsync_looper.store(nullptr, std::memory_order_release);
+  if (st->libandroid) {
+    dlclose(st->libandroid);
+    st->libandroid = nullptr;
+  }
 }
 
 static void stop_decoder_locked(DirectState *st) {
@@ -398,7 +590,7 @@ static void stop_decoder_locked(DirectState *st) {
 
 static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
                                uint32_t gen) {
-  setpriority(PRIO_PROCESS, 0, -10);
+  pin_thread_big_cores("ps5-dec-in", -19);
   LOGI("decoder input thread started gen=%u", gen);
   while (st->running.load(std::memory_order_acquire) &&
          !st->codec_stop.load(std::memory_order_acquire) &&
@@ -430,6 +622,7 @@ static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
         st->last_kf_req_us.store(now, std::memory_order_relaxed);
         send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 1, now, nullptr, 0);
       }
+      release_au(st, std::move(au));
       continue;
     }
 
@@ -439,6 +632,7 @@ static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
       st->drops.fetch_add(1, std::memory_order_relaxed);
       st->awaiting_keyframe.store(true, std::memory_order_release);
       send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 2, mono_us(), nullptr, 0);
+      release_au(st, std::move(au));
       continue;
     }
     size_t cap = 0;
@@ -446,6 +640,7 @@ static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
     if (!dst || au.data.size() > cap) {
       AMediaCodec_queueInputBuffer(codec, static_cast<size_t>(in_idx), 0, 0, 0, 0);
       st->drops.fetch_add(1, std::memory_order_relaxed);
+      release_au(st, std::move(au));
       continue;
     }
     std::memcpy(dst, au.data.data(), au.data.size());
@@ -455,24 +650,26 @@ static void decoder_input_loop(DirectState *st, AMediaCodec *codec,
         au.is_key) {
       st->awaiting_keyframe.store(false, std::memory_order_release);
     }
+    release_au(st, std::move(au));
   }
   LOGI("decoder input thread exited gen=%u", gen);
 }
 
 static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
                                 uint32_t gen) {
-  setpriority(PRIO_PROCESS, 0, -10);
+  pin_thread_big_cores("ps5-dec-out", -19);
   LOGI("decoder output thread started gen=%u", gen);
   int64_t next_pts_ns = 0;
+  int64_t last_target_vsync_ns = 0;
   int64_t last_render_ns = 0;
   constexpr int64_t kFrameNs = 16666667LL;      /* 60 Hz */
-  constexpr int64_t kCushionNs = 4000000LL;     /* 4 ms pacing cushion */
+  constexpr int64_t kFallbackCushionNs = 2000000LL; /* 2 ms fallback cushion */
 
   while (st->running.load(std::memory_order_acquire) &&
          !st->codec_stop.load(std::memory_order_acquire) &&
          st->codec_gen.load(std::memory_order_acquire) == gen) {
     AMediaCodecBufferInfo info;
-    ssize_t idx = AMediaCodec_dequeueOutputBuffer(codec, &info, 10000);
+    ssize_t idx = AMediaCodec_dequeueOutputBuffer(codec, &info, 4000);
     if (idx >= 0) {
       int64_t now_ns = static_cast<int64_t>(mono_ns());
       uint64_t now_us = static_cast<uint64_t>(now_ns / 1000LL);
@@ -483,30 +680,70 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
       }
 
       int64_t render_ns = now_ns;
+      int64_t pace_stamp_ns = now_ns;
       if (st->smooth_pacing.load(std::memory_order_relaxed)) {
-        if (next_pts_ns == 0 ||
-            next_pts_ns < now_ns - 25000000LL ||
-            next_pts_ns > now_ns + 45000000LL) {
-          next_pts_ns = now_ns + kCushionNs;
+        if (st->vsync_valid.load(std::memory_order_acquire)) {
+          next_pts_ns = 0;
+          int64_t P = st->vsync_period_ns.load(std::memory_order_relaxed);
+          if (P < 4000000LL || P > 34000000LL) P = 8333333LL;
+          int64_t frame_step = (P < 11000000LL) ? (2 * P) : P;
+          int64_t v_ref = st->vsync_present_ns.load(std::memory_order_relaxed);
+          int64_t lead = st->vsync_lead_ns.load(std::memory_order_relaxed);
+          int64_t min_present = now_ns + 500000LL + lead;
+          int64_t v_earliest = v_ref;
+          if (v_earliest < min_present) {
+            int64_t k = (min_present - v_earliest + P - 1) / P;
+            v_earliest += k * P;
+          } else {
+            while (v_earliest - P >= min_present) {
+              v_earliest -= P;
+            }
+          }
+          int64_t target_vsync = v_earliest;
+          if (last_target_vsync_ns != 0 &&
+              v_earliest >= last_target_vsync_ns &&
+              v_earliest <= last_target_vsync_ns + 3 * frame_step) {
+            int64_t ideal = last_target_vsync_ns + frame_step;
+            if (ideal >= v_earliest && ideal <= v_earliest + P) {
+              target_vsync = ideal;
+            }
+          }
+          render_ns = target_vsync - (P / 4);
+          if (render_ns < now_ns) render_ns = now_ns;
+          last_target_vsync_ns = target_vsync;
+          pace_stamp_ns = target_vsync;
+          AMediaCodec_releaseOutputBufferAtTime(codec, static_cast<size_t>(idx),
+                                                render_ns);
         } else {
-          next_pts_ns += kFrameNs;
-          int64_t err = (now_ns + kCushionNs) - next_pts_ns;
-          next_pts_ns += err / 16;
+          last_target_vsync_ns = 0;
+          if (next_pts_ns == 0 ||
+              next_pts_ns < now_ns - 25000000LL ||
+              next_pts_ns > now_ns + 45000000LL) {
+            next_pts_ns = now_ns + kFallbackCushionNs;
+          } else {
+            next_pts_ns += kFrameNs;
+            int64_t err = (now_ns + kFallbackCushionNs) - next_pts_ns;
+            next_pts_ns += err / 16;
+          }
+          render_ns = (next_pts_ns < now_ns) ? now_ns : next_pts_ns;
+          pace_stamp_ns = render_ns;
+          AMediaCodec_releaseOutputBufferAtTime(codec, static_cast<size_t>(idx),
+                                                render_ns);
         }
-        render_ns = (next_pts_ns < now_ns) ? now_ns : next_pts_ns;
-        AMediaCodec_releaseOutputBufferAtTime(codec, static_cast<size_t>(idx),
-                                              render_ns);
       } else {
         next_pts_ns = 0;
+        last_target_vsync_ns = 0;
         AMediaCodec_releaseOutputBuffer(codec, static_cast<size_t>(idx), true);
       }
 
-      if (last_render_ns > 0 && render_ns > last_render_ns) {
-        int64_t interval_us = (render_ns - last_render_ns) / 1000LL;
+      if (last_render_ns > 0 && pace_stamp_ns > last_render_ns) {
+        int64_t interval_us = (pace_stamp_ns - last_render_ns) / 1000LL;
         int64_t dev_us = std::llabs(interval_us - 16667LL);
         st->record_pace_dev_us(static_cast<uint32_t>(dev_us));
       }
-      last_render_ns = render_ns;
+      int64_t hold_us = (render_ns > now_ns) ? ((render_ns - now_ns) / 1000LL) : 0;
+      st->record_hold_us(static_cast<uint32_t>(hold_us));
+      last_render_ns = pace_stamp_ns;
       st->frames_rendered.fetch_add(1, std::memory_order_relaxed);
     } else if (idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
       AMediaFormat *fmt = AMediaCodec_getOutputFormat(codec);
@@ -525,13 +762,14 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
 static bool try_configure_codec(AMediaCodec *codec, const char *mime, bool is_hevc,
                                 uint32_t w, uint32_t h,
                                 const std::vector<uint8_t> &csd,
-                                ANativeWindow *win, bool with_picture_order) {
+                                ANativeWindow *win, bool with_picture_order,
+                                int operating_rate) {
   AMediaFormat *fmt = AMediaFormat_new();
   AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
   AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, static_cast<int32_t>(w));
   AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, static_cast<int32_t>(h));
   AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_PRIORITY, 0);
-  AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, 240);
+  AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_OPERATING_RATE, operating_rate);
 #ifdef AMEDIAFORMAT_KEY_LOW_LATENCY
   AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
 #else
@@ -599,22 +837,35 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
     return false;
   }
 
-  bool ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, true);
+  int used_op_rate = 480;
+  bool ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, true, 480);
   if (!ok) {
-    /* Retry once without vendor picture-order key in case HAL rejects it */
+    /* Fall back to 240 Hz operating rate if HAL rejects 480 */
     AMediaCodec_delete(codec);
+    used_op_rate = 240;
     codec = (chosen == ll_name) ? AMediaCodec_createCodecByName(ll_name)
                                 : AMediaCodec_createDecoderByType(mime);
     if (codec) {
-      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false);
+      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, true, 240);
+    }
+  }
+  if (!ok) {
+    /* Retry once without vendor picture-order key in case HAL rejects it */
+    AMediaCodec_delete(codec);
+    used_op_rate = 240;
+    codec = (chosen == ll_name) ? AMediaCodec_createCodecByName(ll_name)
+                                : AMediaCodec_createDecoderByType(mime);
+    if (codec) {
+      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false, 240);
     }
   }
   if (!ok && chosen == ll_name) {
     if (codec) AMediaCodec_delete(codec);
     chosen = mime;
+    used_op_rate = 240;
     codec = AMediaCodec_createDecoderByType(mime);
     if (codec) {
-      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false);
+      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false, 240);
     }
   }
   if (!ok || !codec) {
@@ -635,8 +886,8 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
   uint32_t gen = st->codec_gen.load(std::memory_order_relaxed);
   st->in_thread = std::thread(decoder_input_loop, st, codec, gen);
   st->out_thread = std::thread(decoder_output_loop, st, codec, gen);
-  LOGI("AMediaCodec live: %s (%s %ux%u@%u csd=%zuB)", chosen.c_str(), mime,
-       w, h, st->cfg_fps, csd.size());
+  LOGI("AMediaCodec live: %s (%s %ux%u@%u op_rate=%d csd=%zuB)", chosen.c_str(), mime,
+       w, h, st->cfg_fps, used_op_rate, csd.size());
   return true;
 }
 
@@ -678,7 +929,7 @@ static size_t find_magic(const uint8_t *buf, size_t len) {
 }
 
 static void net_loop(DirectState *st) {
-  setpriority(PRIO_PROCESS, 0, -10);
+  pin_thread_big_cores("ps5-net", -19);
   JNIEnv *env = nullptr;
   bool attached = false;
   if (st->jvm && st->jvm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
@@ -687,11 +938,11 @@ static void net_loop(DirectState *st) {
 
   std::vector<uint8_t> rx(256 * 1024);
   size_t rx_len = 0;
-  std::vector<uint8_t> au(2 * 1024 * 1024);
-  size_t au_len = 0;
+  QueuedAu cur_au;
   uint32_t au_seq = 0;
   bool au_active = false;
-  bool au_key = false;
+  std::vector<int16_t> pcm16_scratch;
+  pcm16_scratch.reserve(2048 * 2);
 
   uint64_t stat_t0 = mono_us();
   uint64_t stat_b0 = 0;
@@ -710,8 +961,10 @@ static void net_loop(DirectState *st) {
     st->sock_fd.store(fd, std::memory_order_release);
     st->connected.store(true, std::memory_order_release);
     rx_len = 0;
-    au_active = false;
-    au_len = 0;
+    if (au_active) {
+      release_au(st, std::move(cur_au));
+      au_active = false;
+    }
     last_ping_us = 0;
     LOGI("connected to %s:%d", st->host.c_str(), st->port);
 
@@ -739,6 +992,10 @@ static void net_loop(DirectState *st) {
           break;
         }
       } else {
+#ifdef TCP_QUICKACK
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
         rx_len += static_cast<size_t>(n);
         st->bytes_rx.fetch_add(static_cast<uint64_t>(n),
                                std::memory_order_relaxed);
@@ -794,30 +1051,32 @@ static void net_loop(DirectState *st) {
           bool last = (h.flags & DIRECT_VFLAG_LAST_CHUNK) != 0;
           bool is_key = (h.flags & DIRECT_VFLAG_KEYFRAME) != 0;
           if (first) {
-            if (au_active && st->streaming.load(std::memory_order_relaxed)) {
-              st->drops.fetch_add(1, std::memory_order_relaxed);
+            if (au_active) {
+              if (st->streaming.load(std::memory_order_relaxed)) {
+                st->drops.fetch_add(1, std::memory_order_relaxed);
+              }
+              release_au(st, std::move(cur_au));
             }
+            cur_au = acquire_au(st, is_key);
             au_active = true;
-            au_len = 0;
             au_seq = h.seq;
-            au_key = is_key;
           } else if (!au_active || h.seq != au_seq) {
+            if (au_active) release_au(st, std::move(cur_au));
             au_active = false;
-            au_len = 0;
             off += rec_len;
             continue;
           }
-          if (au_len + h.payload_len <= au.size()) {
-            std::memcpy(au.data() + au_len, payload, h.payload_len);
-            au_len += h.payload_len;
+          if (cur_au.data.size() + h.payload_len <= 2u * 1024u * 1024u) {
+            cur_au.data.insert(cur_au.data.end(), payload, payload + h.payload_len);
+            if (is_key) cur_au.is_key = true;
           } else {
+            release_au(st, std::move(cur_au));
             au_active = false;
-            au_len = 0;
           }
           if (au_active && last) {
-            enqueue_au(st, au.data(), au_len, au_key || is_key, mono_us());
+            cur_au.rx_us = mono_us();
+            enqueue_au(st, std::move(cur_au));
             au_active = false;
-            au_len = 0;
           }
         } else if (h.op == DIRECT_OP_AUDIO_PCM) {
           if (st->streaming.load(std::memory_order_acquire)) {
@@ -828,17 +1087,18 @@ static void net_loop(DirectState *st) {
             /* Avcap2 encoder=0 emits interleaved float32 stereo 48 kHz PCM (1024 frames = 8192 B). */
             uint32_t frames = h.payload_len / (ch * sizeof(float));
             if (ch == 2 && frames > 0) {
-              std::vector<int16_t> pcm16(static_cast<size_t>(frames) * 2u);
+              size_t n_samples = static_cast<size_t>(frames) * 2u;
+              if (pcm16_scratch.size() < n_samples) pcm16_scratch.resize(n_samples);
               const uint8_t *src = payload;
-              for (uint32_t i = 0; i < frames * 2u; ++i) {
+              for (size_t i = 0; i < n_samples; ++i) {
                 float v = 0.0f;
-                std::memcpy(&v, src + static_cast<size_t>(i) * sizeof(float), sizeof(float));
+                std::memcpy(&v, src + i * sizeof(float), sizeof(float));
                 if (!std::isfinite(v)) v = 0.0f;
                 else if (v > 1.0f) v = 1.0f;
                 else if (v < -1.0f) v = -1.0f;
-                pcm16[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
+                pcm16_scratch[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
               }
-              st->pcm_ring.push(pcm16.data(), frames);
+              st->pcm_ring.push(pcm16_scratch.data(), frames);
             }
           }
         } else if (h.op == DIRECT_OP_PONG) {
@@ -863,8 +1123,8 @@ static void net_loop(DirectState *st) {
         uint64_t f = st->frames_rendered.load(std::memory_order_relaxed);
         double mbps = static_cast<double>(b - stat_b0) * 8.0 / dt / 1e6;
         double fps = static_cast<double>(f - stat_f0) / dt;
-        double dec_avg = 0.0, dec_p95 = 0.0, pace_p95 = 0.0;
-        st->compute_stats(&dec_avg, &dec_p95, &pace_p95);
+        double dec_avg = 0.0, dec_p95 = 0.0, pace_p95 = 0.0, hold_avg = 0.0;
+        st->compute_stats(&dec_avg, &dec_p95, &pace_p95, &hold_avg);
         std::string cimpl;
         {
           std::lock_guard<std::mutex> lk(st->stat_mu);
@@ -883,9 +1143,9 @@ static void net_loop(DirectState *st) {
                               st->last_rtt_us.load(std::memory_order_relaxed)) *
                           1e-3;
           LOGI("%s %ux%u [%s] | %.1f fps | %.2f Mbps | dec=%.2f/%.2f ms (avg/p95) | "
-               "pace_p95=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
+               "pace_p95=%.2f ms | hold=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
                st->cfg_hevc ? "HEVC" : "H264", st->cfg_w, st->cfg_h,
-               cimpl.c_str(), fps, mbps, dec_avg, dec_p95, pace_p95, rtt_ms,
+               cimpl.c_str(), fps, mbps, dec_avg, dec_p95, pace_p95, hold_avg, rtt_ms,
                static_cast<unsigned long long>(st->audio_cbs.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->drops.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->pad_tx.load(std::memory_order_relaxed)));
@@ -917,9 +1177,13 @@ static void shutdown_state() {
   if (!st) return;
   st->streaming.store(false, std::memory_order_release);
   st->running.store(false, std::memory_order_release);
+  if (ALooper *lp = st->vsync_looper.load(std::memory_order_acquire)) {
+    ALooper_wake(lp);
+  }
   int fd = st->sock_fd.load(std::memory_order_acquire);
   if (fd >= 0) shutdown(fd, SHUT_RDWR);
   if (st->net_thread.joinable()) st->net_thread.join();
+  if (st->vsync_thread.joinable()) st->vsync_thread.join();
   {
     std::lock_guard<std::mutex> lk(st->codec_mu);
     stop_decoder_locked(st);
@@ -956,12 +1220,14 @@ Java_com_ps5disp_direct_DirectBridge_nativeInit(JNIEnv *env, jclass cls,
       env->ReleaseStringUTFChars(jhost, cs);
     }
   }
+  init_au_pool(st);
   st->port = static_cast<int>(jport);
   st->running.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(g_mu);
     g_st = st;
   }
+  st->vsync_thread = std::thread(vsync_loop, st);
   st->net_thread = std::thread(net_loop, st);
   LOGI("nativeInit host=%s port=%d", st->host.c_str(), st->port);
 }
@@ -1015,6 +1281,9 @@ Java_com_ps5disp_direct_DirectBridge_nativeStartStream(
   g_st->awaiting_keyframe.store(true, std::memory_order_release);
   clear_au_queue(g_st);
   g_st->streaming.store(true, std::memory_order_release);
+  if (ALooper *lp = g_st->vsync_looper.load(std::memory_order_acquire)) {
+    ALooper_wake(lp);
+  }
   struct ps5disp_direct_stream_ctrl sc;
   std::memset(&sc, 0, sizeof(sc));
   sc.action = DIRECT_CTRL_START;

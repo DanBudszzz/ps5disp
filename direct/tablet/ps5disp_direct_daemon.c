@@ -13,22 +13,287 @@
 #include "ffs_gadget.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #define LOG(fmt, ...) fprintf(stderr, "ps5disp-direct-d: " fmt "\n", ##__VA_ARGS__)
 #define CLIENT_TX_RING_CAP (2u * 1024u * 1024u)
+#define SILICON_TCP_LOW_LAT_PATH "/proc/sys/net/ipv4/tcp_low_latency"
+#define SILICON_CPU4_MIN_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq"
+#define SILICON_CPU4_BOOST_FREQ "1651200"
+
+struct silicon_tune {
+  int saved_tcp_low_lat;
+  int have_tcp_low_lat;
+  char saved_cpu4_min[32];
+  int have_cpu4_min;
+  int cpu4_boosted;
+  int irq_dwc3;
+  int irq_vidc;
+  char saved_dwc3_aff[32];
+  int have_dwc3_aff;
+  char saved_vidc_aff[32];
+  int have_vidc_aff;
+  long ncpus;
+  uint64_t last_refresh_ns;
+};
+
+static int read_sys_str(const char *path, char *buf, size_t cap) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  ssize_t n = read(fd, buf, cap - 1);
+  close(fd);
+  if (n <= 0) return -1;
+  buf[n] = '\0';
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+    buf[--n] = '\0';
+  }
+  return (int)n;
+}
+
+static int write_sys_str(const char *path, const char *val) {
+  int fd = open(path, O_WRONLY);
+  if (fd < 0) return -1;
+  size_t len = strlen(val);
+  ssize_t w = write(fd, val, len);
+  close(fd);
+  return (w == (ssize_t)len) ? 0 : -1;
+}
+
+static int pin_pid_mask(pid_t pid, unsigned int mask) {
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (int i = 0; i < 32; ++i) {
+    if (mask & (1u << i)) CPU_SET(i, &set);
+  }
+  return sched_setaffinity(pid, sizeof(set), &set);
+}
+
+static int find_irq_by_name(const char *needle) {
+  FILE *f = fopen("/proc/interrupts", "r");
+  if (!f) return -1;
+  char line[512];
+  int found = -1;
+  while (fgets(line, sizeof(line), f)) {
+    if (strstr(line, needle) == NULL) continue;
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!isdigit((unsigned char)*p)) continue;
+    char *colon = strchr(p, ':');
+    if (!colon) continue;
+    int irq = (int)strtol(p, NULL, 10);
+    if (irq > 0) {
+      found = irq;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
+static int find_comm_pid(const char *match, int prefix_match) {
+  DIR *dir = opendir("/proc");
+  if (!dir) return -1;
+  struct dirent *de;
+  int found = -1;
+  size_t mlen = strlen(match);
+  while ((de = readdir(dir)) != NULL) {
+    if (!isdigit((unsigned char)de->d_name[0])) continue;
+    char path[96], comm[64];
+    snprintf(path, sizeof(path), "/proc/%s/comm", de->d_name);
+    if (read_sys_str(path, comm, sizeof(comm)) <= 0) continue;
+    if (prefix_match ? (strncmp(comm, match, mlen) == 0) : (strcmp(comm, match) == 0)) {
+      found = (int)strtol(de->d_name, NULL, 10);
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+
+static int find_cmdline_pid(const char *needle) {
+  DIR *dir = opendir("/proc");
+  if (!dir) return -1;
+  struct dirent *de;
+  int found = -1;
+  while ((de = readdir(dir)) != NULL) {
+    if (!isdigit((unsigned char)de->d_name[0])) continue;
+    char path[96], cmd[256];
+    snprintf(path, sizeof(path), "/proc/%s/cmdline", de->d_name);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) continue;
+    ssize_t n = read(fd, cmd, sizeof(cmd) - 1);
+    close(fd);
+    if (n <= 0) continue;
+    for (ssize_t i = 0; i < n; ++i) {
+      if (cmd[i] == '\0') cmd[i] = ' ';
+    }
+    cmd[n] = '\0';
+    if (strstr(cmd, needle) != NULL) {
+      found = (int)strtol(de->d_name, NULL, 10);
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+
+static void pin_process_tasks(pid_t pid, unsigned int mask, int *pinned_out) {
+  char tpath[96];
+  snprintf(tpath, sizeof(tpath), "/proc/%d/task", (int)pid);
+  DIR *dir = opendir(tpath);
+  if (!dir) return;
+  struct dirent *de;
+  int count = 0;
+  while ((de = readdir(dir)) != NULL) {
+    if (!isdigit((unsigned char)de->d_name[0])) continue;
+    pid_t tid = (pid_t)strtol(de->d_name, NULL, 10);
+    if (pin_pid_mask(tid, mask) == 0) count++;
+  }
+  closedir(dir);
+  if (pinned_out) *pinned_out = count;
+}
+
+static void silicon_tune_irq(int irq, const char *hex_aff, unsigned int cpu_mask,
+                             int rt_prio, char *saved_aff, size_t saved_cap,
+                             int *have_saved, int *tid_out) {
+  if (tid_out) *tid_out = -1;
+  if (irq <= 0) return;
+  char path[96];
+  snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity", irq);
+  if (have_saved && !*have_saved && saved_aff && saved_cap > 0) {
+    if (read_sys_str(path, saved_aff, saved_cap) > 0) *have_saved = 1;
+  }
+  write_sys_str(path, hex_aff);
+  char needle[32];
+  snprintf(needle, sizeof(needle), "irq/%d-", irq);
+  int tid = find_comm_pid(needle, 1);
+  if (tid > 0) {
+    pin_pid_mask((pid_t)tid, cpu_mask);
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = rt_prio;
+    sched_setscheduler((pid_t)tid, SCHED_FIFO, &sp);
+    if (tid_out) *tid_out = tid;
+  }
+}
+
+static void silicon_tune_init(struct silicon_tune *st) {
+  memset(st, 0, sizeof(*st));
+  st->irq_dwc3 = -1;
+  st->irq_vidc = -1;
+  st->ncpus = sysconf(_SC_NPROCESSORS_CONF);
+
+  /* Self-pin daemon worker to big cores 4..7, SCHED_FIFO 50, mlockall. */
+  if (st->ncpus >= 8) {
+    pin_pid_mask(0, 0xf0u);
+  }
+  struct sched_param sp;
+  memset(&sp, 0, sizeof(sp));
+  sp.sched_priority = 50;
+  int fifo_rc = sched_setscheduler(0, SCHED_FIFO, &sp);
+  int mlock_rc = mlockall(MCL_CURRENT | MCL_FUTURE);
+
+  /* Save & enable tcp_low_latency=1 */
+  char buf[32];
+  if (read_sys_str(SILICON_TCP_LOW_LAT_PATH, buf, sizeof(buf)) > 0) {
+    st->saved_tcp_low_lat = (int)strtol(buf, NULL, 10);
+    st->have_tcp_low_lat = 1;
+    write_sys_str(SILICON_TCP_LOW_LAT_PATH, "1");
+  }
+
+  /* Save cpu4 scaling_min_freq (boosted only while streaming_active == 1). */
+  if (read_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min,
+                   sizeof(st->saved_cpu4_min)) > 0) {
+    st->have_cpu4_min = 1;
+  }
+
+  st->irq_dwc3 = find_irq_by_name("dwc3");
+  st->irq_vidc = find_irq_by_name("msm-vidc");
+  int dwc3_tid = -1, vidc_tid = -1, hwcodec_tasks = 0;
+  if (st->ncpus >= 8) {
+    silicon_tune_irq(st->irq_dwc3, "10", 0x10u, 55, st->saved_dwc3_aff,
+                     sizeof(st->saved_dwc3_aff), &st->have_dwc3_aff, &dwc3_tid);
+    silicon_tune_irq(st->irq_vidc, "20", 0x20u, 52, st->saved_vidc_aff,
+                     sizeof(st->saved_vidc_aff), &st->have_vidc_aff, &vidc_tid);
+    int hw_pid = find_cmdline_pid("media.hwcodec");
+    if (hw_pid > 0) pin_process_tasks((pid_t)hw_pid, 0xf0u, &hwcodec_tasks);
+  }
+  LOG("silicon tune: ncpu=%ld fifo_rc=%d mlock_rc=%d dwc3_irq=%d(tid=%d->cpu4) "
+      "vidc_irq=%d(tid=%d->cpu5) hwcodec_pinned=%d tcp_ll=1 cpu4_saved=%s",
+      st->ncpus, fifo_rc, mlock_rc, st->irq_dwc3, dwc3_tid,
+      st->irq_vidc, vidc_tid, hwcodec_tasks,
+      st->have_cpu4_min ? st->saved_cpu4_min : "n/a");
+}
+
+static void silicon_tune_set_streaming(struct silicon_tune *st, int active) {
+  if (!st->have_cpu4_min) return;
+  if (active && !st->cpu4_boosted) {
+    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, SILICON_CPU4_BOOST_FREQ) == 0) {
+      st->cpu4_boosted = 1;
+      LOG("silicon tune: cpu4 scaling_min_freq boosted -> %s", SILICON_CPU4_BOOST_FREQ);
+    }
+  } else if (!active && st->cpu4_boosted) {
+    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min) == 0) {
+      st->cpu4_boosted = 0;
+      LOG("silicon tune: cpu4 scaling_min_freq restored -> %s", st->saved_cpu4_min);
+    }
+  }
+}
+
+static void silicon_tune_refresh(struct silicon_tune *st, uint64_t now_ns) {
+  if (st->ncpus < 8) return;
+  if (st->last_refresh_ns != 0 && now_ns - st->last_refresh_ns < 5000000000ull) return;
+  st->last_refresh_ns = now_ns;
+  /* Re-discover dwc3 IRQ in case cable replug re-spawned the threaded IRQ. */
+  if (st->irq_dwc3 <= 0) st->irq_dwc3 = find_irq_by_name("dwc3");
+  if (st->irq_vidc <= 0) st->irq_vidc = find_irq_by_name("msm-vidc");
+  silicon_tune_irq(st->irq_dwc3, "10", 0x10u, 55, st->saved_dwc3_aff,
+                   sizeof(st->saved_dwc3_aff), &st->have_dwc3_aff, NULL);
+  silicon_tune_irq(st->irq_vidc, "20", 0x20u, 52, st->saved_vidc_aff,
+                   sizeof(st->saved_vidc_aff), &st->have_vidc_aff, NULL);
+  int hw_pid = find_cmdline_pid("media.hwcodec");
+  if (hw_pid > 0) pin_process_tasks((pid_t)hw_pid, 0xf0u, NULL);
+}
+
+static void silicon_tune_restore(struct silicon_tune *st) {
+  silicon_tune_set_streaming(st, 0);
+  if (st->have_tcp_low_lat) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", st->saved_tcp_low_lat);
+    write_sys_str(SILICON_TCP_LOW_LAT_PATH, buf);
+    st->have_tcp_low_lat = 0;
+  }
+  if (st->have_dwc3_aff && st->irq_dwc3 > 0) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity", st->irq_dwc3);
+    write_sys_str(path, st->saved_dwc3_aff);
+    st->have_dwc3_aff = 0;
+  }
+  if (st->have_vidc_aff && st->irq_vidc > 0) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/irq/%d/smp_affinity", st->irq_vidc);
+    write_sys_str(path, st->saved_vidc_aff);
+    st->have_vidc_aff = 0;
+  }
+  munlockall();
+  LOG("silicon tune: restored defaults");
+}
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_sigpipe[2] = {-1, -1};
@@ -97,7 +362,10 @@ struct direct_daemon {
   size_t client_rx_len;
   struct ds_hidraw ds;
   struct ps5disp_direct_daemon_cfg cfg;
+  struct silicon_tune stune;
   int pad_only_mode;
+  int streaming_active;
+  int usb_enabled;
   uint64_t rx_bytes;
   uint64_t rx_frames;
   uint64_t rx_audio;
@@ -115,7 +383,7 @@ static void send_daemon_status(struct direct_daemon *d) {
   int n = snprintf(
       json, sizeof(json),
       "{\"hidraw\":%d,\"grabbed\":%d,\"bt\":%d,\"vid\":%u,\"pid\":%u,"
-      "\"batt\":%d,\"pad_only\":%d,\"hid_tx\":%llu,\"hid_out\":%llu,"
+      "\"batt\":%d,\"pad_only\":%d,\"usb_en\":%d,\"hid_tx\":%llu,\"hid_out\":%llu,"
       "\"name\":\"%s\"}",
       d->ds.hid_fd >= 0 ? 1 : 0,
       d->ds.grabbed ? 1 : 0,
@@ -124,6 +392,7 @@ static void send_daemon_status(struct direct_daemon *d) {
       (unsigned)d->ds.pid,
       d->ds.batt_pct,
       d->pad_only_mode ? 1 : 0,
+      d->usb_enabled ? 1 : 0,
       (unsigned long long)d->ds.tx_reports,
       (unsigned long long)d->ds.out_reports,
       d->ds.name[0] ? d->ds.name : "");
@@ -171,6 +440,8 @@ static void client_close(struct direct_daemon *d) {
   d->tx_off = 0;
   d->tx_len = 0;
   d->client_rx_len = 0;
+  d->streaming_active = 0;
+  silicon_tune_set_streaming(&d->stune, 0);
   if (!d->pad_only_mode) {
     d->cfg.hidraw_forward = 0;
     ds_hidraw_set_grab(&d->ds, 0);
@@ -318,6 +589,14 @@ static void handle_client_rx(struct direct_daemon *d, struct ffs_aio *aio) {
         struct ps5disp_direct_stream_ctrl sc;
         if (ps5disp_direct_decode_stream_ctrl(pl, h.payload_len, &sc) == 0) {
           d->pad_only_mode = (sc.action == DIRECT_CTRL_PAD_ONLY) ? 1 : 0;
+          if (sc.action == DIRECT_CTRL_START) {
+            d->streaming_active = 1;
+            silicon_tune_set_streaming(&d->stune, 1);
+            silicon_tune_refresh(&d->stune, 0);
+          } else if (sc.action == DIRECT_CTRL_STOP || sc.action == DIRECT_CTRL_PAD_ONLY) {
+            d->streaming_active = 0;
+            silicon_tune_set_streaming(&d->stune, 0);
+          }
         }
       }
       send_usb_record(aio, h.op, h.flags, h.seq, h.aux, h.pts_us, pl,
@@ -431,7 +710,7 @@ static int run_worker(void *ctx, int notify_fd) {
   }
 
   struct ffs_aio aio;
-  if (ffs_aio_init(&aio, ep_out, ep_in, 4, 2, PS5DISP_DIRECT_XFER_SIZE) != 0) {
+  if (ffs_aio_init(&aio, ep_out, ep_in, 8, 4, PS5DISP_DIRECT_XFER_SIZE) != 0) {
     LOG("ffs_aio_init failed");
     close(ep_out);
     close(ep_in);
@@ -440,6 +719,8 @@ static int run_worker(void *ctx, int notify_fd) {
     free(d.tx_ring);
     return 1;
   }
+
+  silicon_tune_init(&d.stune);
 
   struct ffs_ep0_state ep0_st;
   memset(&ep0_st, 0, sizeof(ep0_st));
@@ -494,7 +775,7 @@ static int run_worker(void *ctx, int notify_fd) {
       n++;
     }
 
-    int timeout = (d.tx_off < d.tx_len) ? 0 : 1;
+    int timeout = (d.tx_off < d.tx_len) ? 0 : 10;
     poll(pfds, n, timeout);
 
     if (pfds[idx_sig].revents & POLLIN) {
@@ -505,21 +786,25 @@ static int run_worker(void *ctx, int notify_fd) {
     if (pfds[idx_ep0].revents & (POLLIN | POLLERR | POLLHUP)) {
       int prev_en = ep0_st.enabled;
       if (ffs_ep0_drain(ep0, &ep0_st, 0) < 0) break;
+      d.usb_enabled = ep0_st.enabled ? 1 : 0;
       if (ep0_st.enabled && !rx_armed) {
         if (ffs_aio_arm_rx(&aio) == 0) {
           rx_armed = 1;
           rebind_tries = 0;
           send_usb_ctrl(&aio, DIRECT_OP_HELLO, 0, ep0_st.enable_count, mono_ns() / 1000ull);
-          LOG("USB enabled; armed 4 AIO RX slots");
+          LOG("USB enabled; armed 8 AIO RX slots");
+          send_daemon_status(&d);
         }
       } else if (!ep0_st.enabled && prev_en && rx_armed) {
         ffs_aio_cancel_all(&aio);
         rx_armed = 0;
         LOG("USB disabled; waiting for host");
+        send_daemon_status(&d);
       }
     }
 
     uint64_t now = mono_ns();
+    silicon_tune_refresh(&d.stune, now);
     if (ds_hidraw_scan(&d.ds, now)) {
       if (d.cfg.hidraw_forward && d.cfg.grab_evdev) {
         ds_hidraw_set_grab(&d.ds, 1);
@@ -567,6 +852,9 @@ static int run_worker(void *ctx, int notify_fd) {
         int bsz = 4 * 1024 * 1024;
         set_nonblock(cfd);
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+        setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
         setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bsz, sizeof(bsz));
         setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bsz, sizeof(bsz));
         client_close(&d);
@@ -637,6 +925,7 @@ static int run_worker(void *ctx, int notify_fd) {
     }
   }
 
+  silicon_tune_restore(&d.stune);
   ds_hidraw_close(&d.ds);
   client_close(&d);
   ffs_aio_destroy(&aio);

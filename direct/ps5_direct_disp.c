@@ -31,8 +31,8 @@
 #define LOG(fmt, ...) fprintf(stderr, "ps5-direct: " fmt "\n", ##__VA_ARGS__)
 #define PS5_DIRECT_PIDFILE "/data/ps5disp_direct.pid"
 
-#define OUT_SLOTS 4
-#define IN_SLOTS 2
+#define OUT_SLOTS 5
+#define IN_SLOTS 3
 #define USB_TIMEOUT_MS 2000u
 #define MAX_AU_BYTES (2u * 1024u * 1024u)
 #define MAX_CSD_BYTES 4096u
@@ -666,7 +666,7 @@ static int send_video_au(struct direct_ctx *c, const uint8_t *au, size_t au_len,
 
 static void poll_pad_output(struct direct_ctx *c, uint64_t now_ns) {
   if (!c->pad || !c->want_rumble) return;
-  if (now_ns - c->last_out_poll_ns < 16000000ull) return;
+  if (now_ns - c->last_out_poll_ns < 4000000ull) return;
   c->last_out_poll_ns = now_ns;
   ps_pad_output out;
   memset(&out, 0, sizeof(out));
@@ -721,6 +721,7 @@ int main(int argc, char **argv) {
   }
 
   signal(SIGPIPE, SIG_IGN);
+  signal(SIGHUP, SIG_IGN);
   setvbuf(stderr, NULL, _IONBF, 0);
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
@@ -875,6 +876,7 @@ int main(int argc, char **argv) {
           uint8_t desc1[0x70];
           vn = ps_capture_read(ctx.cap, raw_buf, MAX_AU_BYTES, desc1);
         }
+        if (drain_completions(&ctx) < 0) break;
         if (vn < 0) {
           LOG("Avcap2 read error rc=%d; dropping to standby", vn);
           close_capture(&ctx);
@@ -918,7 +920,7 @@ int main(int argc, char **argv) {
         stat_bytes0 = ctx.tx_bytes;
       }
 
-      if (!did_work) usleep(ctx.streaming ? 100 : 500);
+      if (!did_work) usleep(ctx.streaming ? 50 : 500);
     }
 
     close_capture(&ctx);

@@ -12,6 +12,7 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -171,21 +172,28 @@ public final class OneClickSetup {
             }
 
             postProgress(main, cb, "Sending " + ASSET_ELF + " to " + target.ip + ":" + PS5_ELF_PORT + "...");
-            long sentBytes = streamAssetToSocket(ctx, ASSET_ELF, target.socket);
-            closeQuiet(target.socket);
             String sentIp = target.ip;
+            Socket elfSock = target.socket;
             target = null;
+            long sentBytes = streamAssetToSocket(ctx, ASSET_ELF, elfSock);
             Log.i(TAG, "[setup] Sent " + sentBytes + " bytes to " + sentIp + ":" + PS5_ELF_PORT);
 
             if (isHostReady == null) {
+                drainPs5Output(elfSock, null, 2000);
+                closeQuiet(elfSock);
                 postDone(main, cb, false,
                         "ELF sent (" + (sentBytes / 1024) + " KB) to " + sentIp + ":" + PS5_ELF_PORT + ".");
                 return;
             }
 
             postProgress(main, cb, "ELF sent — waiting for USB-C handshake...");
-            if (waitForHostReady(isHostReady, HOST_READY_WAIT_MS)) {
+            String lastLine = drainPs5Output(elfSock, isHostReady, HOST_READY_WAIT_MS);
+            closeQuiet(elfSock);
+            if (isHostReady.getAsBoolean()) {
                 postDone(main, cb, true, "Connected to PS5 over USB-C.");
+            } else if (lastLine != null && !lastLine.isEmpty()) {
+                postDone(main, cb, false,
+                        "ELF sent to " + sentIp + " (" + lastLine + ") — waiting for USB-C handshake.");
             } else {
                 postDone(main, cb, false,
                         "ELF sent to " + sentIp + ":" + PS5_ELF_PORT + " — waiting for USB-C cable / handshake.");
@@ -510,8 +518,53 @@ public final class OneClickSetup {
                 sock.shutdownOutput();
             } catch (IOException ignored) {}
         }
-        sleepQuiet(400);
         return total;
+    }
+
+    private static String drainPs5Output(Socket sock, BoolSupplier isHostReady, long timeoutMs) {
+        String lastLine = null;
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        try {
+            sock.setSoTimeout(250);
+            BufferedReader br = new BufferedReader(
+                    new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder lineBuf = new StringBuilder();
+            while (System.currentTimeMillis() < deadline) {
+                if (isHostReady != null && isHostReady.getAsBoolean()) break;
+                try {
+                    int ch = br.read();
+                    if (ch < 0) {
+                        if (lineBuf.length() > 0) {
+                            String l = lineBuf.toString().trim();
+                            if (!l.isEmpty()) {
+                                Log.i(TAG, "[ps5] " + l);
+                                lastLine = l;
+                            }
+                        }
+                        break;
+                    }
+                    if (ch == '\n' || ch == '\r') {
+                        if (lineBuf.length() > 0) {
+                            String l = lineBuf.toString().trim();
+                            lineBuf.setLength(0);
+                            if (!l.isEmpty()) {
+                                Log.i(TAG, "[ps5] " + l);
+                                lastLine = l;
+                            }
+                        }
+                    } else if (lineBuf.length() < 240) {
+                        lineBuf.append((char) ch);
+                    }
+                } catch (java.net.SocketTimeoutException ignored) {
+                    // loop to re-check isHostReady & deadline
+                }
+            }
+        } catch (IOException ignored) {}
+        if (isHostReady != null && !isHostReady.getAsBoolean()) {
+            long rem = deadline - System.currentTimeMillis();
+            if (rem > 0) waitForHostReady(isHostReady, Math.min(rem, 1500));
+        }
+        return lastLine;
     }
 
     private static String shellQuote(String s) {
