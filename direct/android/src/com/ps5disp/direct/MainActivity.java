@@ -3,6 +3,7 @@ package com.ps5disp.direct;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -61,6 +62,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private boolean mGyroEnable = false;
     private boolean mHudOnStart = true;
     private boolean mSmoothPacing = false;
+    private boolean mHdrEnable = false;
+    private boolean mFrontBuffer = true;
     private boolean mAutoConnect = false;
     private int mSelectedUserId = 0;  // 0 = Auto
     private String mPs5Ip = "192.168.1.10";
@@ -124,7 +127,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
 
     // Quick panel dynamic views
     private TextView mQpStatsLine;
-    private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn;
+    private TextView mQpHudBtn, mQpRumbleBtn, mQpLightBtn, mQpGyroBtn, mQpSmoothBtn, mQpFbBtn;
     private TextView[] mQpBrBtns = new TextView[3];
     private final int[] mQpBrVals = new int[]{40, 70, 100};
 
@@ -183,6 +186,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         });
         DirectBridge.nativeInit(DEFAULT_HOST, DEFAULT_PORT);
         DirectBridge.nativeSetSmoothPacing(mSmoothPacing);
+        DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
 
         buildUi();
         registerBackHandler();
@@ -202,6 +206,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mGyroEnable = mPrefs.getBoolean("gyro_enable", false);
         mHudOnStart = mPrefs.getBoolean("hud_on_start", true);
         mSmoothPacing = mPrefs.getBoolean("smooth_pacing", false);
+        mHdrEnable = mPrefs.getBoolean("hdr_enable", false);
+        mFrontBuffer = mPrefs.getBoolean("front_buffer", true);
         mAutoConnect = mPrefs.getBoolean("auto_connect", false);
         mSelectedUserId = mPrefs.getInt("user_id", 0);
         mPs5Ip = mPrefs.getString("ps5_ip", "192.168.1.10");
@@ -219,6 +225,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 .putBoolean("gyro_enable", mGyroEnable)
                 .putBoolean("hud_on_start", mHudOnStart)
                 .putBoolean("smooth_pacing", mSmoothPacing)
+                .putBoolean("hdr_enable", mHdrEnable)
+                .putBoolean("front_buffer", mFrontBuffer)
                 .putBoolean("auto_connect", mAutoConnect)
                 .putInt("user_id", mSelectedUserId)
                 .putString("ps5_ip", mPs5Ip)
@@ -321,7 +329,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mLauncherRoot.setFocusable(true);
         mLauncherRoot.setFocusableInTouchMode(true);
         int padH = Theme.dp(this, 18);
-        int padV = Theme.dp(this, 10);
+        int padV = Theme.dp(this, 6);
         mLauncherRoot.setPadding(padH, padV, padH, padV);
 
         // 1. Compact Top Bar
@@ -438,7 +446,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         strip.setPadding(Theme.dp(this, 14), Theme.dp(this, 9), Theme.dp(this, 14), Theme.dp(this, 9));
         LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        stripLp.topMargin = Theme.dp(this, 10);
+        stripLp.topMargin = Theme.dp(this, 8);
 
         mStage1Dot = new TextView(this);
         mStage1Status = new TextView(this);
@@ -469,7 +477,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         cols.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams colsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        colsLp.topMargin = Theme.dp(this, 10);
+        colsLp.topMargin = Theme.dp(this, 8);
 
         // Left column: Live DualSense Visualizer + Launch Controls
         LinearLayout left = new LinearLayout(this);
@@ -577,7 +585,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         right.setOrientation(LinearLayout.VERTICAL);
         right.setBackground(Theme.box(Theme.SLATE_SURFACE, Theme.RULE_HAIRLINE,
                 Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 6)));
-        right.setPadding(Theme.dp(this, 14), Theme.dp(this, 12), Theme.dp(this, 14), Theme.dp(this, 12));
+        right.setPadding(Theme.dp(this, 14), Theme.dp(this, 9), Theme.dp(this, 14), Theme.dp(this, 9));
 
         right.addView(makeHeading("Display & Input Settings"));
 
@@ -586,8 +594,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         LinearLayout codecSeg = makeSegContainer();
         mCodecBtns[0] = makeSegButton("HEVC", () -> { mCodec = 1; savePrefs(); refreshSegs(); });
         mCodecBtns[1] = makeSegButton("H.264", () -> { mCodec = 0; savePrefs(); refreshSegs(); });
-        codecSeg.addView(mCodecBtns[0], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
-        codecSeg.addView(mCodecBtns[1], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+        codecSeg.addView(mCodecBtns[0], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
+        codecSeg.addView(mCodecBtns[1], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
         right.addView(codecSeg);
 
         // Resolution
@@ -595,8 +603,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         LinearLayout resSeg = makeSegContainer();
         mResBtns[0] = makeSegButton("1080p60", () -> { mResMode = 4; savePrefs(); refreshSegs(); });
         mResBtns[1] = makeSegButton("1440p60", () -> { mResMode = 5; savePrefs(); refreshSegs(); });
-        resSeg.addView(mResBtns[0], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
-        resSeg.addView(mResBtns[1], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+        resSeg.addView(mResBtns[0], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
+        resSeg.addView(mResBtns[1], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
         right.addView(resSeg);
 
         TextView resNote = new TextView(this);
@@ -619,7 +627,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 refreshSegs();
             });
             Theme.styleMono(mBitrateBtns[i]);
-            brSeg.addView(mBitrateBtns[i], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+            brSeg.addView(mBitrateBtns[i], new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f));
         }
         right.addView(brSeg);
 
@@ -648,7 +656,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         togRow2.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams tr2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tr2Lp.topMargin = Theme.dp(this, 8);
+        tr2Lp.topMargin = Theme.dp(this, 6);
         togRow2.addView(makeToggleChip("Lightbar Sync", mLightbarEnable, c -> {
             mLightbarEnable = c; mPad.setLightbarEnabled(c); savePrefs(); pushDaemonCfg(); refreshQuickPanelState();
         }), chipLeftLp());
@@ -661,7 +669,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         togRow3.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams tr3Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tr3Lp.topMargin = Theme.dp(this, 8);
+        tr3Lp.topMargin = Theme.dp(this, 6);
         togRow3.addView(makeToggleChip("Telemetry HUD", mHudOnStart, c -> {
             mHudOnStart = c; savePrefs();
         }), chipLeftLp());
@@ -672,6 +680,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
             refreshQuickPanelState();
         }), chipRightLp());
         right.addView(togRow3, tr3Lp);
+
+        LinearLayout togRow4 = new LinearLayout(this);
+        togRow4.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tr4Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tr4Lp.topMargin = Theme.dp(this, 6);
+        togRow4.addView(makeToggleChip("HDR10 (10-bit)", mHdrEnable, c -> {
+            mHdrEnable = c;
+            savePrefs();
+        }), chipLeftLp());
+        togRow4.addView(makeToggleChip("Front-Buffer", mFrontBuffer, c -> {
+            mFrontBuffer = c;
+            DirectBridge.nativeSetFrontBuffer(c);
+            savePrefs();
+            refreshQuickPanelState();
+        }), chipRightLp());
+        right.addView(togRow4, tr4Lp);
 
         // PS5 Profile row
         right.addView(makeFieldLabel("PS5 Controller Profile"));
@@ -774,8 +799,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         tv.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = Theme.dp(this, 9);
-        lp.bottomMargin = Theme.dp(this, 4);
+        lp.topMargin = Theme.dp(this, 6);
+        lp.bottomMargin = Theme.dp(this, 3);
         tv.setLayoutParams(lp);
         return tv;
     }
@@ -818,13 +843,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
     private interface BoolConsumer { void accept(boolean v); }
 
     private LinearLayout.LayoutParams chipLeftLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f);
         lp.rightMargin = Theme.dp(this, 6);
         return lp;
     }
 
     private LinearLayout.LayoutParams chipRightLp() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Theme.dp(this, 44), 1f);
         lp.leftMargin = Theme.dp(this, 2);
         return lp;
     }
@@ -837,7 +862,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         row.setPadding(Theme.dp(this, 12), 0, Theme.dp(this, 10), 0);
         row.setFocusable(true);
         row.setClickable(true);
-        row.setMinimumHeight(Theme.dp(this, 48));
+        row.setMinimumHeight(Theme.dp(this, 44));
 
         TextView tv = new TextView(this);
         tv.setText(label);
@@ -920,7 +945,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
         autoBtn.setTextColor(mSelectedUserId == 0 ? Theme.CHALK_INK : Theme.COOL_MUTED);
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 48));
+                ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 44));
         alp.rightMargin = Theme.dp(this, 8);
         mProfileRow.addView(autoBtn, alp);
 
@@ -940,7 +965,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                     Math.max(1, Theme.dp(this, 1)), Theme.dp(this, 5)));
             b.setTextColor(sel ? Theme.CHALK_INK : Theme.COOL_MUTED);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 48));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Theme.dp(this, 44));
             lp.rightMargin = Theme.dp(this, 8);
             mProfileRow.addView(b, lp);
         }
@@ -1084,17 +1109,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         tRow2.addView(mQpGyroBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
         mQuickPanel.addView(tRow2, tRow2Lp);
 
-        mQpSmoothBtn = makeSecondaryButton("Smooth 60 Hz Pacing");
+        mQpSmoothBtn = makeSecondaryButton("Smooth Pacing");
         mQpSmoothBtn.setOnClickListener(v -> {
             mSmoothPacing = !mSmoothPacing;
             DirectBridge.nativeSetSmoothPacing(mSmoothPacing);
             savePrefs();
             refreshQuickPanelState();
         });
-        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Theme.dp(this, 48));
-        smLp.topMargin = Theme.dp(this, 6);
-        mQuickPanel.addView(mQpSmoothBtn, smLp);
+        mQpFbBtn = makeSecondaryButton("Front-Buffer");
+        mQpFbBtn.setOnClickListener(v -> {
+            mFrontBuffer = !mFrontBuffer;
+            DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
+            savePrefs();
+            refreshQuickPanelState();
+        });
+        LinearLayout tRow3 = new LinearLayout(this);
+        tRow3.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tRow3Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tRow3Lp.topMargin = Theme.dp(this, 6);
+        LinearLayout.LayoutParams trLp3 = new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f);
+        trLp3.rightMargin = Theme.dp(this, 6);
+        tRow3.addView(mQpSmoothBtn, trLp3);
+        tRow3.addView(mQpFbBtn, new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
+        mQuickPanel.addView(tRow3, tRow3Lp);
 
         mQuickPanel.addView(makeFieldLabel("Bitrate (Mbps)"));
         LinearLayout qBrSeg = makeSegContainer();
@@ -1105,7 +1143,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                 savePrefs();
                 refreshSegs();
                 DirectBridge.nativeStartStream(mCodec, mResMode, mBitrateMbps,
-                        mAudioEnable, true, mRumbleEnable, mSelectedUserId);
+                        mAudioEnable, true, mRumbleEnable, mHdrEnable, mSelectedUserId);
             });
             Theme.styleMono(mQpBrBtns[i]);
             qBrSeg.addView(mQpBrBtns[i], new LinearLayout.LayoutParams(0, Theme.dp(this, 48), 1f));
@@ -1163,6 +1201,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         styleToggleChip(mQpLightBtn, mLightbarEnable);
         styleToggleChip(mQpGyroBtn, mGyroEnable);
         if (mQpSmoothBtn != null) styleToggleChip(mQpSmoothBtn, mSmoothPacing);
+        if (mQpFbBtn != null) styleToggleChip(mQpFbBtn, mFrontBuffer);
         for (int i = 0; i < mQpBrVals.length; ++i) {
             boolean sel = (mBitrateMbps == mQpBrVals[i]);
             mQpBrBtns[i].setBackground(Theme.segmentBg(this, sel));
@@ -1238,14 +1277,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         mHudView.setVisibility(mHudVisible ? View.VISIBLE : View.GONE);
         mLauncherScroll.setVisibility(View.GONE);
         mStreamLayer.setVisibility(View.VISIBLE);
+        if (Build.VERSION.SDK_INT >= 26) {
+            getWindow().setColorMode((mHdrEnable && mCodec == 1)
+                    ? ActivityInfo.COLOR_MODE_HDR
+                    : ActivityInfo.COLOR_MODE_DEFAULT);
+        }
         applySystemBars(true);
         applyInputForwarding(true);
 
         if (mSurfaceReady) {
             DirectBridge.nativeAttachSurface(mSurfaceView.getHolder().getSurface());
         }
+        DirectBridge.nativeSetFrontBuffer(mFrontBuffer);
         DirectBridge.nativeStartStream(mCodec, mResMode, mBitrateMbps,
-                mAudioEnable, true, mRumbleEnable, mSelectedUserId);
+                mAudioEnable, true, mRumbleEnable, mHdrEnable, mSelectedUserId);
     }
 
     private void exitStreamMode() {
@@ -1259,6 +1304,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
         applyInputForwarding(false);
         DirectBridge.nativeStopStream();
         DirectBridge.nativeDetachSurface();
+        if (Build.VERSION.SDK_INT >= 26) {
+            getWindow().setColorMode(ActivityInfo.COLOR_MODE_DEFAULT);
+        }
         mStreamLayer.setVisibility(View.GONE);
         mLauncherScroll.setVisibility(View.VISIBLE);
         applySystemBars(false);
@@ -1534,13 +1582,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Du
                         ? ("HID" + (mHidrawGrabbed ? "*" : "") + " " + (batt >= 0 ? batt + "%" : "ON"))
                         : (mPad.isConnected() ? (batt >= 0 ? "Pad " + batt + "%" : "Pad ON") : "No Pad");
                 long shownTx = mHidrawAvailable ? mHidTxReports : padTx;
-                String tag = cimpl.contains("low_latency") ? (codec + " LL") : codec;
-                String line = String.format(
-                        "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
-                        tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, shownTx, drops);
+                boolean isHdr = obj.optBoolean("hdr", false);
+                boolean isFb = obj.optBoolean("front_buffer", false);
+                double blitMs = obj.optDouble("blit_avg_ms", 0.0);
+                String cName = (isHdr && "HEVC".equals(codec)) ? "HEVC10" : codec;
+                String tag = cimpl.contains("low_latency") ? (cName + " LL") : cName;
+                if (isFb) tag += " FB";
+                String line = isFb
+                        ? String.format(
+                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | blit %.2f ms | usb %.2f ms | %s | tx=%d | drops=%d",
+                                tag, w, h, fps, mbps, decAvg, decP95, blitMs, rtt, padStr, shownTx, drops)
+                        : String.format(
+                                "%s %dx%d | %.1f fps | %.1f Mbps | dec %.2f/%.2f ms | pace %.1f ms | usb %.2f ms | %s | tx=%d | drops=%d",
+                                tag, w, h, fps, mbps, decAvg, decP95, paceP95, rtt, padStr, shownTx, drops);
                 mHudView.setText(line);
-                mQpStatsLine.setText(String.format("%s %dx%d · %.1f fps · dec %.2f ms · pace %.1f ms",
-                        tag, w, h, fps, decAvg, paceP95));
+                mQpStatsLine.setText(String.format("%s %dx%d · %.1f fps · dec %.2f ms",
+                        tag, w, h, fps, decAvg));
             }
 
             refreshStartButtonState();

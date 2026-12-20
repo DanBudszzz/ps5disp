@@ -70,6 +70,7 @@ enum {
 /* DIRECT_OP_STREAM_CTRL flags */
 #define DIRECT_CTRL_FLAG_PAD    0x0001u
 #define DIRECT_CTRL_FLAG_RUMBLE 0x0002u
+#define DIRECT_CTRL_FLAG_HDR    0x0004u
 
 struct ps5disp_direct_pad_state {
   uint32_t buttons;

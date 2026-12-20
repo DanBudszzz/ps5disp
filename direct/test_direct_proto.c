@@ -121,13 +121,13 @@ int main(void) {
 
   /* 7. STREAM_CTRL roundtrip */
   struct ps5disp_direct_stream_ctrl sc_in = {DIRECT_CTRL_START, 1, 4, 1, 80,
-      DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE, 0x10001234u, 0}, sc_out;
+      DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE | DIRECT_CTRL_FLAG_HDR, 0x10001234u, 0}, sc_out;
   uint8_t sbuf[PS5DISP_DIRECT_STREAM_CTRL_SIZE];
   ps5disp_direct_encode_stream_ctrl(sbuf, &sc_in);
   CHECK(ps5disp_direct_decode_stream_ctrl(sbuf, sizeof(sbuf), &sc_out) == 0, "ctrl decode");
   CHECK(sc_out.action == DIRECT_CTRL_START && sc_out.codec == 1 && sc_out.res_mode == 4 &&
         sc_out.audio_enable == 1 && sc_out.bitrate_mbps == 80 &&
-        sc_out.flags == (DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE) &&
+        sc_out.flags == (DIRECT_CTRL_FLAG_PAD | DIRECT_CTRL_FLAG_RUMBLE | DIRECT_CTRL_FLAG_HDR) &&
         sc_out.user_id == 0x10001234u, "ctrl fields");
 
   /* 8. HOST_INFO framing */

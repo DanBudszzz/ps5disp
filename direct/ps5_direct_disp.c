@@ -280,11 +280,11 @@ static void send_host_info(struct direct_ctx *c) {
   char json[PS5DISP_DIRECT_HOST_INFO_MAX];
   int pos = snprintf(
       json, sizeof(json),
-      "{\"fw\":\"%s\",\"streaming\":%d,\"codec\":\"%s\",\"width\":%u,"
+      "{\"fw\":\"%s\",\"streaming\":%d,\"codec\":\"%s\",\"hdr\":%d,\"width\":%u,"
       "\"height\":%u,\"fps\":%u,\"mbps\":%u,\"audio\":%d,"
       "\"pad_open\":%d,\"pad_dev\":%u,\"user_id\":%u,\"user_name\":\"%s\","
       "\"profiles\":[",
-      fw_str, c->streaming ? 1 : 0, c->is_hevc ? "hevc" : "h264",
+      fw_str, c->streaming ? 1 : 0, c->is_hevc ? "hevc" : "h264", c->is_hdr ? 1 : 0,
       c->width ? c->width : 1920u, c->height ? c->height : 1080u,
       c->fps ? c->fps : 60u, c->bitrate_mbps ? c->bitrate_mbps : 80u,
       c->audio_ok ? 1 : 0, c->pad ? 1 : 0,
@@ -376,23 +376,41 @@ static void close_capture(struct direct_ctx *c) {
   c->csd_len = 0;
 }
 
-static ps_capture *open_avcap(int want_hevc, int want_1440p, uint32_t avg_bps,
-                              uint32_t peak_bps, int *out_is_hevc,
-                              uint32_t *out_res) {
+static ps_capture *open_avcap(int want_hevc, int want_1440p, int want_hdr,
+                              uint32_t avg_bps, uint32_t peak_bps,
+                              int *out_is_hevc, uint32_t *out_res,
+                              int *out_is_hdr) {
   int switches[5] = {1, 1, 1, 1, 0}; /* HEVC, HDR, LARGE, BITRATE, SMALL */
   ps_capture_set_experimental(switches, "/data/ps5disp_direct_exp");
   ps_capture_set_start_phase(1);
   ps_capture_set_ticks_per_ms(g_tsc_ticks_per_ms);
 
   uint32_t res = want_1440p ? 5u : 4u;
+  ps_capture *cap = NULL;
+  *out_is_hdr = 0;
+
+  if (want_hevc && want_hdr) {
+    ps_capture_set_video_mode(res, 1u /*60fps*/);
+    ps_capture_set_codec(1u);
+    ps_capture_set_ten_bit(1u);
+    ps_capture_set_opening_bitrate(avg_bps, peak_bps);
+    if (ps_capture_open_or_fall_back(&cap) == 0 && cap) {
+      *out_is_hevc = 1;
+      *out_is_hdr = 1;
+      *out_res = ps_capture_video_resolution();
+      return cap;
+    }
+    LOG("HEVC 10-bit HDR open failed, falling back to 8-bit SDR");
+  }
+
   ps_capture_set_video_mode(res, 1u /*60fps*/);
   ps_capture_set_codec(want_hevc ? 1u : 0u);
   ps_capture_set_ten_bit(0u);
   ps_capture_set_opening_bitrate(avg_bps, peak_bps);
 
-  ps_capture *cap = NULL;
   if (ps_capture_open_or_fall_back(&cap) == 0 && cap) {
     *out_is_hevc = want_hevc ? 1 : 0;
+    *out_is_hdr = 0;
     *out_res = ps_capture_video_resolution();
     return cap;
   }
@@ -405,6 +423,7 @@ static ps_capture *open_avcap(int want_hevc, int want_1440p, uint32_t avg_bps,
                                    peak_bps > 75000000u ? 75000000u : peak_bps);
     if (ps_capture_open_or_fall_back(&cap) == 0 && cap) {
       *out_is_hevc = 0;
+      *out_is_hdr = 0;
       *out_res = ps_capture_video_resolution();
       return cap;
     }
@@ -416,6 +435,7 @@ static void apply_start_stream(struct direct_ctx *c,
                                const struct ps5disp_direct_stream_ctrl *sc) {
   int want_hevc = sc->codec ? 1 : 0;
   int want_1440p = (sc->res_mode == 5) ? 1 : 0;
+  int want_hdr = (want_hevc && (sc->flags & DIRECT_CTRL_FLAG_HDR)) ? 1 : 0;
   uint32_t mbps = sc->bitrate_mbps;
   if (mbps < 10) mbps = 10;
   if (mbps > 150) mbps = 150;
@@ -435,9 +455,10 @@ static void apply_start_stream(struct direct_ctx *c,
   if (peak_bps > 150000000u) peak_bps = 150000000u;
 
   int is_hevc = want_hevc;
+  int is_hdr = 0;
   uint32_t actual_res = 4;
-  ps_capture *cap = open_avcap(want_hevc, want_1440p, avg_bps, peak_bps,
-                               &is_hevc, &actual_res);
+  ps_capture *cap = open_avcap(want_hevc, want_1440p, want_hdr, avg_bps, peak_bps,
+                               &is_hevc, &actual_res, &is_hdr);
   if (!cap) {
     const char *step = "unknown";
     int rc = ps_capture_last_failure(&step);
@@ -448,6 +469,7 @@ static void apply_start_stream(struct direct_ctx *c,
 
   c->cap = cap;
   c->is_hevc = is_hevc;
+  c->is_hdr = is_hdr;
   c->width = res_to_w(actual_res);
   c->height = res_to_h(actual_res);
   c->fps = 60;
@@ -468,8 +490,9 @@ static void apply_start_stream(struct direct_ctx *c,
   c->need_config = 1;
   c->need_keyframe = 1;
   c->need_host_info = 1;
-  LOG("Avcap2 LIVE: %s %ux%u@60 %u Mbps audio_pcm=%d csd=%zuB pad=%d",
-      c->is_hevc ? "HEVC" : "H.264", c->width, c->height, c->bitrate_mbps,
+  LOG("Avcap2 LIVE: %s%s %ux%u@60 %u Mbps audio_pcm=%d csd=%zuB pad=%d",
+      c->is_hevc ? "HEVC" : "H.264", c->is_hdr ? "10(HDR)" : "",
+      c->width, c->height, c->bitrate_mbps,
       c->audio_ok, c->csd_len, c->pad ? 1 : 0);
 }
 

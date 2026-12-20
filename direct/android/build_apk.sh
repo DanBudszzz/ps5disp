@@ -37,7 +37,8 @@ echo "[1/6] Compiling libps5disp_direct.so (arm64-v8a)..."
   -I"$DIRECT_DIR" \
   -o "$BUILD/pkg/lib/arm64-v8a/libps5disp_direct.so" \
   "$DIR/jni/ps5disp_direct_jni.cpp" \
-  -lmediandk -laaudio -landroid -llog
+  "$DIR/jni/front_buffer_renderer.cpp" \
+  -lmediandk -laaudio -landroid -lEGL -lGLESv3 -llog
 "$STRIP" --strip-unneeded "$BUILD/pkg/lib/arm64-v8a/libps5disp_direct.so"
 
 echo "[2/6] Linking manifest with aapt2..."

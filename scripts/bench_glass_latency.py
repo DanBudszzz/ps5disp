@@ -71,12 +71,15 @@ def main():
     # 2. Logcat telemetry summary
     raw_log = adb_sh(args.serial, f"logcat -d -s Ps5DispDirect | grep 'fps |' | tail -n {args.log_lines}")
     pat = re.compile(
-        r"(HEVC|H264)\s+(\d+x\d+)\s+\[([^\]]+)\]\s+\|\s+([\d.]+)\s+fps\s+\|\s+([\d.]+)\s+Mbps\s+\|"
+        r"(HEVC10|HEVC|H264)\s+(\d+x\d+)\s+\[([^\]]+)\]\s+\|\s+([\d.]+)\s+fps\s+\|\s+([\d.]+)\s+Mbps\s+\|"
         r"\s+dec=([\d.]+)/([\d.]+)\s+ms.*?\|\s+pace_p95=([\d.]+)\s+ms"
-        r"(?:\s+\|\s+hold=([\d.]+)\s+ms)?\s+\|\s+usb_rtt=([\d.]+)\s+ms"
+        r"(?:\s+\|\s+hold=([\d.]+)\s+ms)?"
+        r"(?:\s+\|\s+fb=(\d+)\s+blit=([\d.]+)\s+ms)?"
+        r"\s+\|\s+usb_rtt=([\d.]+)\s+ms"
         r".*?drops=(\d+)"
     )
-    fps_l, mbps_l, davg_l, dp95_l, pp95_l, hold_l, rtt_l, drops_l = [], [], [], [], [], [], [], []
+    fps_l, mbps_l, davg_l, dp95_l, pp95_l, hold_l, blit_l, rtt_l, drops_l = [], [], [], [], [], [], [], [], []
+    fb_mode = 0
     codec_str = ""
     for line in raw_log.splitlines():
         m = pat.search(line)
@@ -90,8 +93,12 @@ def main():
         pp95_l.append(float(m.group(8)))
         if m.group(9) is not None:
             hold_l.append(float(m.group(9)))
-        rtt_l.append(float(m.group(10)))
-        drops_l.append(int(m.group(11)))
+        if m.group(10) is not None:
+            fb_mode = int(m.group(10))
+        if m.group(11) is not None:
+            blit_l.append(float(m.group(11)))
+        rtt_l.append(float(m.group(12)))
+        drops_l.append(int(m.group(13)))
     print(f"\n[2] Stream Telemetry (N={len(fps_l)} s) {codec_str}")
     if fps_l:
         print(f"  fps={statistics.median(fps_l):.2f} p50 ({min(fps_l):.1f}-{max(fps_l):.1f}) | mbps={statistics.mean(mbps_l):.2f} avg ({max(mbps_l):.2f} max)")
@@ -99,8 +106,17 @@ def main():
         print(f"  dec_p95: p50={pct(dp95_l,50):.2f} ms  p95={pct(dp95_l,95):.2f} ms  max={max(dp95_l):.2f} ms")
         print(f"  usb_rtt: p50={pct(rtt_l,50):.2f} ms  p95={pct(rtt_l,95):.2f} ms  max={max(rtt_l):.2f} ms")
         hold_str = f" | hold_avg={pct(hold_l,50):.2f} ms" if hold_l else ""
-        print(f"  pace_p95: p50={pct(pp95_l,50):.2f} ms  p95={pct(pp95_l,95):.2f} ms{hold_str} | drops={drops_l[0]}->{drops_l[-1]}")
-        if hold_l and len(rows) >= 10:
+        fb_str = f" | fb={fb_mode} blit_avg={pct(blit_l,50):.2f} ms" if blit_l else ""
+        print(f"  pace_p95: p50={pct(pp95_l,50):.2f} ms  p95={pct(pp95_l,95):.2f} ms{hold_str}{fb_str} | drops={drops_l[0]}->{drops_l[-1]}")
+        if fb_mode == 1 and blit_l:
+            dec_p50 = pct(davg_l, 50)
+            blit_p50 = pct(blit_l, 50)
+            print(
+                f"  Front-Buffer zero-queue (0 BLAST commits): au_rx->scanout_RAM = "
+                f"{dec_p50 + blit_p50:.2f} ms (dec {dec_p50:.2f} + blit {blit_p50:.2f}) "
+                f"+ ~4.17 ms avg 120Hz phase ≈ ~{dec_p50 + blit_p50 + 4.17:.2f} ms"
+            )
+        elif hold_l and len(rows) >= 10:
             sf_wait = [(b - a) / 1e6 for a, b, c in rows if b >= a]
             hold_p50 = pct(hold_l, 50)
             sf_p50 = pct(sf_wait, 50)

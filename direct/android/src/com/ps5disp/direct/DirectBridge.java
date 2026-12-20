@@ -32,11 +32,13 @@ public final class DirectBridge {
     public static native void nativeDetachSurface();
     public static native void nativeStartStream(
             int codec, int resMode, int bitrateMbps,
-            boolean audioEnable, boolean padEnable, boolean rumbleEnable, int userId);
+            boolean audioEnable, boolean padEnable, boolean rumbleEnable,
+            boolean hdrEnable, int userId);
     public static native void nativeStopStream();
     public static native void nativeQueryHostInfo();
     public static native void nativeRequestKeyframe();
     public static native void nativeSetSmoothPacing(boolean enabled);
+    public static native void nativeSetFrontBuffer(boolean enabled);
     public static native void nativeSetDaemonCfg(
             boolean hidrawForward, boolean rumble, boolean lightbar,
             boolean triggers, boolean gyro, boolean grabEvdev);

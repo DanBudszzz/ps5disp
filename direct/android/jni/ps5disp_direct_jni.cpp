@@ -1,4 +1,5 @@
 #include "ps5disp_direct_proto.h"
+#include "front_buffer_renderer.h"
 
 #include <aaudio/AAudio.h>
 #include <android/choreographer.h>
@@ -30,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -135,6 +137,8 @@ struct DirectState {
   std::atomic<bool> connected{false};
   std::atomic<bool> streaming{false};
   std::atomic<bool> smooth_pacing{false};
+  std::atomic<bool> front_buffer_want{true};
+  std::atomic<bool> front_buffer_active{false};
   std::atomic<int> sock_fd{-1};
   std::mutex tx_mu;
 
@@ -174,11 +178,13 @@ struct DirectState {
   std::mutex codec_mu;
   ANativeWindow *window = nullptr;
   AMediaCodec *codec = nullptr;
+  std::unique_ptr<FrontBufferRenderer> fb_renderer;
   std::thread in_thread;
   std::thread out_thread;
   std::atomic<bool> codec_stop{false};
   std::atomic<uint32_t> codec_gen{0};
   bool cfg_hevc = true;
+  bool cfg_hdr = false;
   uint32_t cfg_w = 0;
   uint32_t cfg_h = 0;
   uint32_t cfg_fps = 60;
@@ -210,6 +216,7 @@ struct DirectState {
   double last_dec_avg = 0.0;
   double last_dec_p95 = 0.0;
   double last_pace_p95 = 0.0;
+  double last_blit_avg = 0.0;
   std::string host_info_json = "null";
   std::string daemon_status_json = "null";
   std::vector<uint32_t> dec_samples_us;
@@ -582,9 +589,15 @@ static void stop_decoder_locked(DirectState *st) {
     AMediaCodec_stop(c);
     AMediaCodec_delete(c);
   }
+  if (st->fb_renderer) {
+    st->front_buffer_active.store(false, std::memory_order_release);
+    st->fb_renderer->destroy();
+    st->fb_renderer.reset();
+  }
   st->cfg_csd.clear();
   st->cfg_w = 0;
   st->cfg_h = 0;
+  st->cfg_hdr = false;
   st->codec_impl.clear();
 }
 
@@ -681,7 +694,8 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
 
       int64_t render_ns = now_ns;
       int64_t pace_stamp_ns = now_ns;
-      if (st->smooth_pacing.load(std::memory_order_relaxed)) {
+      if (!st->front_buffer_active.load(std::memory_order_relaxed) &&
+          st->smooth_pacing.load(std::memory_order_relaxed)) {
         if (st->vsync_valid.load(std::memory_order_acquire)) {
           next_pts_ns = 0;
           int64_t P = st->vsync_period_ns.load(std::memory_order_relaxed);
@@ -760,7 +774,7 @@ static void decoder_output_loop(DirectState *st, AMediaCodec *codec,
 }
 
 static bool try_configure_codec(AMediaCodec *codec, const char *mime, bool is_hevc,
-                                uint32_t w, uint32_t h,
+                                bool is_hdr, uint32_t w, uint32_t h,
                                 const std::vector<uint8_t> &csd,
                                 ANativeWindow *win, bool with_picture_order,
                                 int operating_rate) {
@@ -779,6 +793,11 @@ static bool try_configure_codec(AMediaCodec *codec, const char *mime, bool is_he
   AMediaFormat_setInt32(fmt, "vendor.rtc-ext-dec-low-latency.enable", 1);
   if (with_picture_order) {
     AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+  }
+  if (is_hdr) {
+    AMediaFormat_setInt32(fmt, "color-standard", 6 /* BT2020 */);
+    AMediaFormat_setInt32(fmt, "color-transfer", 6 /* ST2084 PQ */);
+    AMediaFormat_setInt32(fmt, "color-range", 2 /* LIMITED */);
   }
 
   if (!csd.empty()) {
@@ -808,16 +827,32 @@ static bool try_configure_codec(AMediaCodec *codec, const char *mime, bool is_he
   return true;
 }
 
-static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
+static bool configure_decoder(DirectState *st, bool is_hevc, bool is_hdr, uint32_t w,
                               uint32_t h, uint32_t fps,
                               const std::vector<uint8_t> &csd) {
   std::lock_guard<std::mutex> lk(st->codec_mu);
   if (!st->window || w == 0 || h == 0) return false;
-  if (st->codec && st->cfg_hevc == is_hevc && st->cfg_w == w &&
-      st->cfg_h == h && st->cfg_csd == csd) {
+  bool want_fb = st->front_buffer_want.load(std::memory_order_relaxed) && !is_hdr;
+  if (st->codec && st->cfg_hevc == is_hevc && st->cfg_hdr == is_hdr &&
+      st->cfg_w == w && st->cfg_h == h && st->cfg_csd == csd &&
+      st->front_buffer_active.load(std::memory_order_relaxed) == want_fb) {
     return true;
   }
   stop_decoder_locked(st);
+
+  ANativeWindow *target_win = st->window;
+  bool fb_on = false;
+  if (want_fb) {
+    auto fbr = std::make_unique<FrontBufferRenderer>();
+    if (fbr->init(st->window, static_cast<int>(w), static_cast<int>(h))) {
+      target_win = fbr->getInputWindow();
+      st->fb_renderer = std::move(fbr);
+      fb_on = true;
+    } else {
+      LOGW("FrontBufferRenderer init failed; falling back to Direct BLAST");
+    }
+  }
+  st->front_buffer_active.store(fb_on, std::memory_order_release);
 
   const char *mime = is_hevc ? "video/hevc" : "video/avc";
   const char *ll_name = is_hevc
@@ -834,11 +869,16 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
   }
   if (!codec) {
     LOGE("failed to create decoder for %s", mime);
+    if (st->fb_renderer) {
+      st->front_buffer_active.store(false, std::memory_order_release);
+      st->fb_renderer->destroy();
+      st->fb_renderer.reset();
+    }
     return false;
   }
 
   int used_op_rate = 480;
-  bool ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, true, 480);
+  bool ok = try_configure_codec(codec, mime, is_hevc, is_hdr, w, h, csd, target_win, true, 480);
   if (!ok) {
     /* Fall back to 240 Hz operating rate if HAL rejects 480 */
     AMediaCodec_delete(codec);
@@ -846,7 +886,7 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
     codec = (chosen == ll_name) ? AMediaCodec_createCodecByName(ll_name)
                                 : AMediaCodec_createDecoderByType(mime);
     if (codec) {
-      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, true, 240);
+      ok = try_configure_codec(codec, mime, is_hevc, is_hdr, w, h, csd, target_win, true, 240);
     }
   }
   if (!ok) {
@@ -856,7 +896,7 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
     codec = (chosen == ll_name) ? AMediaCodec_createCodecByName(ll_name)
                                 : AMediaCodec_createDecoderByType(mime);
     if (codec) {
-      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false, 240);
+      ok = try_configure_codec(codec, mime, is_hevc, is_hdr, w, h, csd, target_win, false, 240);
     }
   }
   if (!ok && chosen == ll_name) {
@@ -865,17 +905,23 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
     used_op_rate = 240;
     codec = AMediaCodec_createDecoderByType(mime);
     if (codec) {
-      ok = try_configure_codec(codec, mime, is_hevc, w, h, csd, st->window, false, 240);
+      ok = try_configure_codec(codec, mime, is_hevc, is_hdr, w, h, csd, target_win, false, 240);
     }
   }
   if (!ok || !codec) {
     if (codec) AMediaCodec_delete(codec);
+    if (st->fb_renderer) {
+      st->front_buffer_active.store(false, std::memory_order_release);
+      st->fb_renderer->destroy();
+      st->fb_renderer.reset();
+    }
     LOGE("all decoder configure attempts failed for %s %ux%u", mime, w, h);
     return false;
   }
 
   st->codec = codec;
   st->cfg_hevc = is_hevc;
+  st->cfg_hdr = is_hdr;
   st->cfg_w = w;
   st->cfg_h = h;
   st->cfg_fps = fps ? fps : 60;
@@ -886,8 +932,9 @@ static bool configure_decoder(DirectState *st, bool is_hevc, uint32_t w,
   uint32_t gen = st->codec_gen.load(std::memory_order_relaxed);
   st->in_thread = std::thread(decoder_input_loop, st, codec, gen);
   st->out_thread = std::thread(decoder_output_loop, st, codec, gen);
-  LOGI("AMediaCodec live: %s (%s %ux%u@%u op_rate=%d csd=%zuB)", chosen.c_str(), mime,
-       w, h, st->cfg_fps, used_op_rate, csd.size());
+  LOGI("AMediaCodec live: %s (%s%s %ux%u@%u op_rate=%d fb=%d csd=%zuB)",
+       chosen.c_str(), mime, is_hdr ? " HDR10" : "",
+       w, h, st->cfg_fps, used_op_rate, fb_on ? 1 : 0, csd.size());
   return true;
 }
 
@@ -1040,11 +1087,12 @@ static void net_loop(DirectState *st) {
         } else if (h.op == DIRECT_OP_CONFIG) {
           if (st->streaming.load(std::memory_order_acquire)) {
             bool is_hevc = (h.flags & DIRECT_CFG_HEVC) != 0;
+            bool is_hdr = (h.flags & DIRECT_CFG_HDR) != 0;
             uint32_t w = (h.aux >> 16) & 0xffffu;
             uint32_t ht = h.aux & 0xffffu;
             uint32_t fps = static_cast<uint32_t>((h.pts_us >> 32) & 0xffffu);
             std::vector<uint8_t> csd(payload, payload + h.payload_len);
-            configure_decoder(st, is_hevc, w, ht, fps, csd);
+            configure_decoder(st, is_hevc, is_hdr, w, ht, fps, csd);
           }
         } else if (h.op == DIRECT_OP_VIDEO_AU) {
           bool first = (h.flags & DIRECT_VFLAG_FIRST_CHUNK) != 0;
@@ -1125,7 +1173,17 @@ static void net_loop(DirectState *st) {
         double fps = static_cast<double>(f - stat_f0) / dt;
         double dec_avg = 0.0, dec_p95 = 0.0, pace_p95 = 0.0, hold_avg = 0.0;
         st->compute_stats(&dec_avg, &dec_p95, &pace_p95, &hold_avg);
+        double blit_avg = 0.0;
         std::string cimpl;
+        bool fb_act = false;
+        bool hdr_act = false;
+        {
+          std::lock_guard<std::mutex> clk(st->codec_mu);
+          cimpl = st->codec_impl;
+          fb_act = st->front_buffer_active.load(std::memory_order_relaxed);
+          hdr_act = st->cfg_hdr;
+          if (st->fb_renderer) blit_avg = st->fb_renderer->consumeBlitAvgMs();
+        }
         {
           std::lock_guard<std::mutex> lk(st->stat_mu);
           st->last_fps = fps;
@@ -1133,19 +1191,18 @@ static void net_loop(DirectState *st) {
           st->last_dec_avg = dec_avg;
           st->last_dec_p95 = dec_p95;
           st->last_pace_p95 = pace_p95;
-        }
-        {
-          std::lock_guard<std::mutex> clk(st->codec_mu);
-          cimpl = st->codec_impl;
+          st->last_blit_avg = blit_avg;
         }
         if (st->streaming.load(std::memory_order_relaxed)) {
           double rtt_ms = static_cast<double>(
                               st->last_rtt_us.load(std::memory_order_relaxed)) *
                           1e-3;
+          const char *cname = st->cfg_hevc ? (hdr_act ? "HEVC10" : "HEVC") : "H264";
           LOGI("%s %ux%u [%s] | %.1f fps | %.2f Mbps | dec=%.2f/%.2f ms (avg/p95) | "
-               "pace_p95=%.2f ms | hold=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
-               st->cfg_hevc ? "HEVC" : "H264", st->cfg_w, st->cfg_h,
-               cimpl.c_str(), fps, mbps, dec_avg, dec_p95, pace_p95, hold_avg, rtt_ms,
+               "pace_p95=%.2f ms | hold=%.2f ms | fb=%d blit=%.2f ms | usb_rtt=%.2f ms | audio_cb=%llu | drops=%llu | pad_tx=%llu",
+               cname, st->cfg_w, st->cfg_h,
+               cimpl.c_str(), fps, mbps, dec_avg, dec_p95, pace_p95, hold_avg,
+               fb_act ? 1 : 0, blit_avg, rtt_ms,
                static_cast<unsigned long long>(st->audio_cbs.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->drops.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(st->pad_tx.load(std::memory_order_relaxed)));
@@ -1274,7 +1331,8 @@ Java_com_ps5disp_direct_DirectBridge_nativeDetachSurface(JNIEnv * /*env*/, jclas
 extern "C" JNIEXPORT void JNICALL
 Java_com_ps5disp_direct_DirectBridge_nativeStartStream(
     JNIEnv * /*env*/, jclass /*cls*/, jint codec, jint resMode, jint bitrateMbps,
-    jboolean audioEnable, jboolean padEnable, jboolean rumbleEnable, jint userId) {
+    jboolean audioEnable, jboolean padEnable, jboolean rumbleEnable, jboolean hdrEnable,
+    jint userId) {
   std::lock_guard<std::mutex> lk(g_mu);
   if (!g_st) return;
   g_st->drops.store(0, std::memory_order_relaxed);
@@ -1294,12 +1352,13 @@ Java_com_ps5disp_direct_DirectBridge_nativeStartStream(
   uint16_t fl = 0;
   if (padEnable) fl |= DIRECT_CTRL_FLAG_PAD;
   if (rumbleEnable) fl |= DIRECT_CTRL_FLAG_RUMBLE;
+  if (codec && hdrEnable) fl |= DIRECT_CTRL_FLAG_HDR;
   sc.flags = fl;
   sc.user_id = static_cast<uint32_t>(userId);
   send_stream_ctrl(g_st, sc);
-  LOGI("StartStream codec=%d res=%d mbps=%d audio=%d pad=%d rumble=%d user=0x%x",
-       sc.codec, sc.res_mode, sc.bitrate_mbps, sc.audio_enable,
-       padEnable ? 1 : 0, rumbleEnable ? 1 : 0, sc.user_id);
+  LOGI("StartStream codec=%d hdr=%d res=%d mbps=%d audio=%d pad=%d rumble=%d user=0x%x",
+       sc.codec, (fl & DIRECT_CTRL_FLAG_HDR) ? 1 : 0, sc.res_mode, sc.bitrate_mbps,
+       sc.audio_enable, padEnable ? 1 : 0, rumbleEnable ? 1 : 0, sc.user_id);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1349,6 +1408,39 @@ Java_com_ps5disp_direct_DirectBridge_nativeSetSmoothPacing(JNIEnv * /*env*/,
   if (!g_st) return;
   g_st->smooth_pacing.store(enabled ? true : false, std::memory_order_release);
   LOGI("smooth_pacing=%d", enabled ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_ps5disp_direct_DirectBridge_nativeSetFrontBuffer(JNIEnv * /*env*/,
+                                                          jclass /*cls*/,
+                                                          jboolean enabled) {
+  DirectState *st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    st = g_st;
+  }
+  if (!st) return;
+  st->front_buffer_want.store(enabled ? true : false, std::memory_order_release);
+  LOGI("front_buffer_want=%d", enabled ? 1 : 0);
+  if (st->streaming.load(std::memory_order_acquire)) {
+    bool hevc = false, hdr = false;
+    uint32_t w = 0, h = 0, fps = 60;
+    std::vector<uint8_t> csd;
+    {
+      std::lock_guard<std::mutex> clk(st->codec_mu);
+      hevc = st->cfg_hevc;
+      hdr = st->cfg_hdr;
+      w = st->cfg_w;
+      h = st->cfg_h;
+      fps = st->cfg_fps;
+      csd = st->cfg_csd;
+    }
+    if (w > 0 && h > 0 && !csd.empty()) {
+      configure_decoder(st, hevc, hdr, w, h, fps, csd);
+      st->awaiting_keyframe.store(true, std::memory_order_release);
+      send_record_locked(st, DIRECT_OP_KEYFRAME_REQ, 0, 0, 4, mono_us(), nullptr, 0);
+    }
+  }
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1442,8 +1534,9 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
                                                             jclass /*cls*/) {
   std::lock_guard<std::mutex> lk(g_mu);
   if (!g_st) return env->NewStringUTF("{\"connected\":false,\"host_info\":null}");
-  double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0, pp95 = 0.0;
+  double fps = 0.0, mbps = 0.0, davg = 0.0, dp95 = 0.0, pp95 = 0.0, blit_avg = 0.0;
   std::string hinfo, dstat, cimpl;
+  bool hdr_act = false, fb_act = false;
   {
     std::lock_guard<std::mutex> slk(g_st->stat_mu);
     fps = g_st->last_fps;
@@ -1451,20 +1544,23 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
     davg = g_st->last_dec_avg;
     dp95 = g_st->last_dec_p95;
     pp95 = g_st->last_pace_p95;
+    blit_avg = g_st->last_blit_avg;
     hinfo = g_st->host_info_json;
     dstat = g_st->daemon_status_json;
   }
   {
     std::lock_guard<std::mutex> clk(g_st->codec_mu);
     cimpl = g_st->codec_impl;
+    hdr_act = g_st->cfg_hdr;
+    fb_act = g_st->front_buffer_active.load(std::memory_order_relaxed);
   }
   double rtt = static_cast<double>(g_st->last_rtt_us.load(std::memory_order_relaxed)) * 1e-3;
   char buf[2800];
   std::snprintf(
       buf, sizeof(buf),
       "{\"connected\":%s,\"streaming\":%s,\"usb_rtt_ms\":%.2f,\"codec\":\"%s\","
-      "\"codec_impl\":\"%s\",\"smooth_pacing\":%s,"
-      "\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
+      "\"codec_impl\":\"%s\",\"smooth_pacing\":%s,\"hdr\":%s,\"front_buffer\":%s,"
+      "\"blit_avg_ms\":%.2f,\"width\":%u,\"height\":%u,\"fps\":%.1f,\"mbps\":%.2f,"
       "\"dec_avg_ms\":%.2f,\"dec_p95_ms\":%.2f,\"pace_p95_ms\":%.2f,"
       "\"audio_cb\":%llu,\"drops\":%llu,\"pad_tx\":%llu,"
       "\"host_info\":%s,\"daemon_status\":%s}",
@@ -1472,6 +1568,7 @@ Java_com_ps5disp_direct_DirectBridge_nativeGetTelemetryJson(JNIEnv *env,
       g_st->streaming.load(std::memory_order_relaxed) ? "true" : "false",
       rtt, g_st->cfg_hevc ? "HEVC" : "H.264", cimpl.c_str(),
       g_st->smooth_pacing.load(std::memory_order_relaxed) ? "true" : "false",
+      hdr_act ? "true" : "false", fb_act ? "true" : "false", blit_avg,
       g_st->cfg_w, g_st->cfg_h, fps, mbps, davg, dp95, pp95,
       static_cast<unsigned long long>(g_st->audio_cbs.load(std::memory_order_relaxed)),
       static_cast<unsigned long long>(g_st->drops.load(std::memory_order_relaxed)),

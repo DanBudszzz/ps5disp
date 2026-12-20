@@ -35,12 +35,15 @@
 #define CLIENT_TX_RING_CAP (2u * 1024u * 1024u)
 #define SILICON_TCP_LOW_LAT_PATH "/proc/sys/net/ipv4/tcp_low_latency"
 #define SILICON_CPU4_MIN_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq"
+#define SILICON_CPU4_MAX_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_max_freq"
+#define SILICON_CPU4_AVAIL_FREQ_PATH "/sys/devices/system/cpu/cpu4/cpufreq/scaling_available_frequencies"
 #define SILICON_CPU4_BOOST_FREQ "1651200"
 
 struct silicon_tune {
   int saved_tcp_low_lat;
   int have_tcp_low_lat;
   char saved_cpu4_min[32];
+  char boost_cpu4_freq[32];
   int have_cpu4_min;
   int cpu4_boosted;
   int irq_dwc3;
@@ -217,10 +220,33 @@ static void silicon_tune_init(struct silicon_tune *st) {
     write_sys_str(SILICON_TCP_LOW_LAT_PATH, "1");
   }
 
-  /* Save cpu4 scaling_min_freq (boosted only while streaming_active == 1). */
+  /* Save cpu4 scaling_min_freq & pick optimal ~70% boost freq dynamically. */
   if (read_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min,
                    sizeof(st->saved_cpu4_min)) > 0) {
     st->have_cpu4_min = 1;
+    snprintf(st->boost_cpu4_freq, sizeof(st->boost_cpu4_freq), "%s", SILICON_CPU4_BOOST_FREQ);
+    char avail[512], maxb[32];
+    if (read_sys_str(SILICON_CPU4_AVAIL_FREQ_PATH, avail, sizeof(avail)) > 0) {
+      if (strstr(avail, SILICON_CPU4_BOOST_FREQ) == NULL &&
+          read_sys_str(SILICON_CPU4_MAX_FREQ_PATH, maxb, sizeof(maxb)) > 0) {
+        long target = (strtol(maxb, NULL, 10) * 7) / 10;
+        long best = 0, best_diff = 0x7fffffffL;
+        char *p = avail;
+        while (*p) {
+          while (*p == ' ' || *p == '\t') p++;
+          if (!isdigit((unsigned char)*p)) break;
+          long f = strtol(p, &p, 10);
+          long diff = (f >= target) ? (f - target) : (target - f);
+          if (best == 0 || diff < best_diff) {
+            best = f;
+            best_diff = diff;
+          }
+        }
+        if (best > 0) {
+          snprintf(st->boost_cpu4_freq, sizeof(st->boost_cpu4_freq), "%ld", best);
+        }
+      }
+    }
   }
 
   st->irq_dwc3 = find_irq_by_name("dwc3");
@@ -244,9 +270,10 @@ static void silicon_tune_init(struct silicon_tune *st) {
 static void silicon_tune_set_streaming(struct silicon_tune *st, int active) {
   if (!st->have_cpu4_min) return;
   if (active && !st->cpu4_boosted) {
-    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, SILICON_CPU4_BOOST_FREQ) == 0) {
+    const char *bf = st->boost_cpu4_freq[0] ? st->boost_cpu4_freq : SILICON_CPU4_BOOST_FREQ;
+    if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, bf) == 0) {
       st->cpu4_boosted = 1;
-      LOG("silicon tune: cpu4 scaling_min_freq boosted -> %s", SILICON_CPU4_BOOST_FREQ);
+      LOG("silicon tune: cpu4 scaling_min_freq boosted -> %s", bf);
     }
   } else if (!active && st->cpu4_boosted) {
     if (write_sys_str(SILICON_CPU4_MIN_FREQ_PATH, st->saved_cpu4_min) == 0) {
